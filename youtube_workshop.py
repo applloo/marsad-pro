@@ -1,0 +1,634 @@
+# -*- coding: utf-8 -*-
+"""🎬 ورشة يوتيوب (من نسخة 9.18).
+
+الفكرة: موضوع اتثار ← نجمع فيديوهات القنوات المصرية والعربية عنه ← برومبت لجيميناي يلخص كل فيديو بالتفصيل
+(واقعة / تصريح / رأي المذيع + المصادر اللي اتقالت) ← خريطة المواضيع والزوايا ← التأكد من المصادر ← أسلوب السكريبت.
+
+مفيش أي تكلفة ذكاء اصطناعي من التطبيق: كل البرومبتات بتتنسخ وتتلزق في جيميناي (اشتراك صاحب التطبيق).
+جمع الفيديوهات:
+  • قنوات بعينها: من «خلاصة القناة» العامة في يوتيوب (مش محتاجة أي مفتاح) — آخر ~15 فيديو لكل قناة.
+  • بحث عام في كل يوتيوب: محتاج YOUTUBE_API_KEY في Secrets (مجاني، حوالي 100 بحث في اليوم).
+    من غيره: التطبيق بيفتحلك بحث يوتيوب جاهز، وتلزق اللينكات اللي عاجباك.
+الملف ده مفيهوش Streamlit عشان يتختبر لوحده؛ الشاشة في app.py.
+"""
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote_plus, urlparse, parse_qs
+import xml.etree.ElementTree as ET
+
+import requests
+
+TIMEOUT = 12
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+      "Accept-Language": "ar,en;q=0.8"}
+API = "https://www.googleapis.com/youtube/v3/"
+
+# القنوات الافتراضية (تقدر تضيف وتشيل من الشاشة). اسم الحساب بيتأكد منه التطبيق أول مرة ويقولك لقاه ولا لأ.
+DEFAULT_CHANNELS = [
+    {"name": "القاهرة الإخبارية", "handle": "@AlQaheraNews", "country": "مصر", "group": "مصرية"},
+    {"name": "اليوم السابع", "handle": "@youm7", "country": "مصر", "group": "مصرية"},
+    {"name": "الجزيرة", "handle": "@aljazeera", "country": "قطر", "group": "عربية"},
+    {"name": "الجزيرة مباشر", "handle": "@aljazeeramubasher", "country": "قطر", "group": "عربية"},
+    {"name": "العربية", "handle": "@AlArabiya", "country": "السعودية", "group": "عربية"},
+    {"name": "الحدث", "handle": "@AlHadath", "country": "السعودية", "group": "عربية"},
+    {"name": "الشرق للأخبار", "handle": "@AsharqNews", "country": "السعودية", "group": "عربية"},
+    {"name": "سكاي نيوز عربية", "handle": "@skynewsarabia", "country": "الإمارات", "group": "عربية"},
+    {"name": "بي بي سي عربي", "handle": "@bbcnewsarabic", "country": "بريطانيا", "group": "دولية بالعربي"},
+    {"name": "فرانس 24 عربي", "handle": "@France24_ar", "country": "فرنسا", "group": "دولية بالعربي"},
+    {"name": "دويتشه فيله عربية", "handle": "@dwarabic", "country": "ألمانيا", "group": "دولية بالعربي"},
+    {"name": "آر تي عربي", "handle": "@RTarabic", "country": "روسيا", "group": "دولية بالعربي"},
+]
+
+PERIODS = {"آخر 24 ساعة": 1, "آخر 3 أيام": 3, "آخر أسبوع": 7, "آخر أسبوعين": 14, "آخر شهر": 30}
+# فلتر «تاريخ الرفع» في صفحة بحث يوتيوب نفسها
+_YT_SP = {1: "EgIIAg%253D%253D", 3: "EgIIAw%253D%253D", 7: "EgIIAw%253D%253D", 14: "EgIIBA%253D%253D", 30: "EgIIBA%253D%253D"}
+
+SCRIPT_STYLES = {
+    "حكاية سياسية مبسطة": "احكي الموضوع كأنه حكاية فيها أبطال ودوافع وأحداث متتالية، بلغة القهوة البسيطة، من غير ما تخترع أي حاجة.",
+    "تحليل هادي": "اشرح الموضوع خطوة بخطوة: إيه اللي حصل، ليه، مين المستفيد، وإيه اللي ممكن يحصل بعد كده، مع فصل الواقعة عن الرأي.",
+    "الحقيقة ورا الكلام": "خد أهم الادعاءات اللي اتقالت في القنوات، وقول لكل واحد: اتأكدنا منه ولا لأ، ومصدره الأصلي قال إيه بالظبط.",
+    "مقارنة القنوات": "قارن إزاي كل قناة غطّت الموضوع: بتركز على إيه، بتتجاهل إيه، وخطها ليه كده، من غير ما تنحاز.",
+    "رد هادي على رواية معينة": "خد الرواية الأشهر اللي اتقالت ورد عليها بالمعلومات اللي اتأكدنا منها بس، بأدب ومن غير هجوم شخصي.",
+    "ملخص سريع للي فاته الموضوع": "اختصر الموضوع للي ماتابعش: حصل إيه، ليه مهم، والناس مختلفة على إيه، في نقط واضحة.",
+}
+
+
+# ───────── أدوات صغيرة ─────────
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def video_id(text):
+    """بيطلع رقم الفيديو من أي شكل لينك يوتيوب (watch / youtu.be / shorts / live / embed) أو من الرقم نفسه"""
+    s = str(text or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    try:
+        u = urlparse(s if "://" in s else "https://" + s)
+    except Exception:
+        return None
+    host = (u.hostname or "").lower().replace("www.", "").replace("m.", "", 1)
+    if host == "youtu.be":
+        cand = u.path.strip("/").split("/")[0]
+    elif host.endswith("youtube.com") or host.endswith("youtube-nocookie.com"):
+        if u.path == "/watch":
+            cand = (parse_qs(u.query).get("v") or [""])[0]
+        else:
+            m = re.match(r"^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})", u.path)
+            cand = m.group(1) if m else ""
+    else:
+        return None
+    return cand if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand or "") else None
+
+
+def links_from_text(text):
+    """كل لينكات يوتيوب في نص ملزوق (من غير تكرار وبنفس الترتيب)"""
+    out = []
+    for tok in re.findall(r"(?:https?://)?(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+", str(text or "")):
+        vid = video_id(tok.rstrip(").,،;"))
+        if vid and vid not in out:
+            out.append(vid)
+    return out
+
+
+def watch_url(vid):
+    return f"https://www.youtube.com/watch?v={vid}"
+
+
+def thumb_url(vid):
+    return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"
+
+
+def norm_ar(s):
+    s = str(s or "").lower()
+    s = re.sub("[إأآٱ]", "ا", s)
+    s = s.replace("ة", "ه").replace("ى", "ي").replace("ـ", "")
+    return re.sub("[ً-ْ]", "", s)
+
+
+def split_terms(text):
+    return [t.strip() for t in re.split(r"[,،;\n]+", str(text or "")) if t.strip()]
+
+
+def matches(text, terms, mode="any"):
+    """الفيديو عن الموضوع لو عنوانه/وصفه فيه كلمة (أو كل الكلمات) من كلمات الموضوع. بيتسامح في ال التعريف والهمزات"""
+    if not terms:
+        return True
+    t = norm_ar(text)
+
+    def one(term):
+        words = [w for w in norm_ar(term).split() if w]
+        return all((w in t) or (w.startswith("ال") and w[2:] in t) for w in words)
+
+    hits = [one(x) for x in terms]
+    return all(hits) if mode == "all" else any(hits)
+
+
+def iso_minutes(dur):
+    """PT1H2M10S ← 62"""
+    m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(dur or ""))
+    if not m:
+        return None
+    d, h, mi, se = (int(x or 0) for x in m.groups())
+    return round(d * 1440 + h * 60 + mi + se / 60)
+
+
+def fmt_date(iso):
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=2)))
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(iso or "")[:16]
+
+
+def youtube_search_link(query, days):
+    sp = _YT_SP.get(int(days or 7), "")
+    return f"https://www.youtube.com/results?search_query={quote_plus(query)}" + (f"&sp={sp}" if sp else "")
+
+
+def batches(items, size=5):
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
+# ───────── جمع الفيديوهات ─────────
+
+def resolve_channel(handle_or_url, api_key=None, diag=None):
+    """بيرجع رقم القناة (UC…) من @اسم_الحساب أو لينك القناة. None لو ملقاهاش"""
+    diag = diag if diag is not None else []
+    s = str(handle_or_url or "").strip()
+    m = re.search(r"(UC[A-Za-z0-9_-]{22})", s)
+    if m:
+        return m.group(1)
+    h = re.search(r"@([A-Za-z0-9._-]{3,})", s)
+    handle = "@" + h.group(1) if h else (s if s.startswith("@") else "")
+    if not handle:
+        diag.append(f"«{s}»: مش لينك قناة ولا اسم حساب يبدأ بـ @")
+        return None
+    if api_key:
+        try:
+            r = requests.get(API + "channels", params={"part": "id", "forHandle": handle, "key": api_key}, timeout=TIMEOUT)
+            items = r.json().get("items") or []
+            if items:
+                return items[0]["id"]
+            diag.append(f"{handle}: مفتاح يوتيوب قال مفيش قناة بالاسم ده ({r.status_code})")
+        except Exception as e:
+            diag.append(f"{handle}: مفتاح يوتيوب تعذّر ({type(e).__name__})")
+    try:
+        r = requests.get(f"https://www.youtube.com/{handle}", headers=UA, timeout=TIMEOUT)
+        m = (re.search(r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{22})"', r.text)
+             or re.search(r'"externalId":"(UC[A-Za-z0-9_-]{22})"', r.text)
+             or re.search(r'"channelId":"(UC[A-Za-z0-9_-]{22})"', r.text))
+        if m:
+            return m.group(1)
+        diag.append(f"{handle}: صفحة القناة اتفتحت ({r.status_code}) بس مفيهاش رقم القناة")
+    except Exception as e:
+        diag.append(f"{handle}: صفحة القناة مافتحتش ({type(e).__name__})")
+    return None
+
+
+_NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015",
+       "media": "http://search.yahoo.com/mrss/"}
+
+
+def parse_feed(xml_text, channel_name="", country=""):
+    out = []
+    root = ET.fromstring(xml_text)
+    feed_author = (root.findtext("a:author/a:name", default="", namespaces=_NS) or "").strip()
+    for e in root.findall("a:entry", _NS):
+        vid = e.findtext("yt:videoId", default="", namespaces=_NS)
+        if not vid:
+            continue
+        out.append({
+            "id": vid, "url": watch_url(vid),
+            "title": (e.findtext("a:title", default="", namespaces=_NS) or "").strip(),
+            "channel": channel_name or (e.findtext("a:author/a:name", default="", namespaces=_NS) or feed_author).strip(),
+            "channel_id": e.findtext("yt:channelId", default="", namespaces=_NS),
+            "country": country,
+            "published": e.findtext("a:published", default="", namespaces=_NS),
+            "desc": (e.findtext("media:group/media:description", default="", namespaces=_NS) or "")[:600],
+            "views": None, "minutes": None, "via": "قناة من القايمة",
+        })
+    return out
+
+
+def channel_videos(channel_id, channel_name="", country="", diag=None):
+    diag = diag if diag is not None else []
+    try:
+        r = requests.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}", headers=UA, timeout=TIMEOUT)
+        if r.status_code != 200:
+            diag.append(f"{channel_name}: خلاصة القناة رجعت {r.status_code}")
+            return []
+        return parse_feed(r.text, channel_name, country)
+    except Exception as e:
+        diag.append(f"{channel_name}: خلاصة القناة تعذّرت ({type(e).__name__})")
+        return []
+
+
+def _recent(v, days):
+    try:
+        dt = datetime.fromisoformat(str(v.get("published")).replace("Z", "+00:00"))
+        return dt >= datetime.now(timezone.utc) - timedelta(days=int(days))
+    except Exception:
+        return True
+
+
+def from_channels(channels, terms, days, mode="any", api_key=None, cache=None):
+    """فيديوهات القنوات المختارة اللي عن الموضوع في الفترة. cache: dict بيحفظ أرقام القنوات اللي اتعرفت"""
+    cache = cache if cache is not None else {}
+    found, diag, status = [], [], {}
+    for ch in channels:
+        key = ch.get("handle") or ch.get("url") or ch.get("name")
+        cid = ch.get("channel_id") or cache.get(key)
+        if not cid:
+            cid = resolve_channel(ch.get("handle") or ch.get("url"), api_key, diag)
+            if cid:
+                cache[key] = cid
+        if not cid:
+            status[ch.get("name", key)] = "❌ مش لاقي القناة — الزق لينكها الصح"
+            continue
+        vids = channel_videos(cid, ch.get("name", ""), ch.get("country", ""), diag)
+        hit = [v for v in vids if _recent(v, days) and matches(v["title"] + " " + v["desc"], terms, mode)]
+        status[ch.get("name", key)] = f"✅ {len(hit)} فيديو عن الموضوع (من آخر {len(vids)})"
+        found += hit
+    return found, status, diag
+
+
+def api_search(query, api_key, days, max_results=25, region="EG", lang="ar", diag=None):
+    """بحث عام في كل يوتيوب بمفتاح يوتيوب (100 وحدة من الـ10,000 اليومية المجانية)"""
+    diag = diag if diag is not None else []
+    after = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        r = requests.get(API + "search", params={
+            "part": "snippet", "q": query, "type": "video", "order": "relevance", "maxResults": int(max_results),
+            "publishedAfter": after, "regionCode": region, "relevanceLanguage": lang, "key": api_key}, timeout=TIMEOUT)
+        js = r.json()
+        if r.status_code != 200:
+            msg = ((js.get("error") or {}).get("message") or "")[:160]
+            diag.append(f"بحث يوتيوب العام رجع {r.status_code}: {msg}")
+            return []
+    except Exception as e:
+        diag.append(f"بحث يوتيوب العام تعذّر ({type(e).__name__})")
+        return []
+    out = []
+    for it in js.get("items") or []:
+        vid = (it.get("id") or {}).get("videoId")
+        sn = it.get("snippet") or {}
+        if vid:
+            out.append({"id": vid, "url": watch_url(vid), "title": sn.get("title", ""), "channel": sn.get("channelTitle", ""),
+                        "channel_id": sn.get("channelId", ""), "country": "", "published": sn.get("publishedAt", ""),
+                        "desc": (sn.get("description") or "")[:600], "views": None, "minutes": None, "via": "بحث عام"})
+    return out
+
+
+def api_details(videos, api_key, diag=None):
+    """المدة وعدد المشاهدات (وحدة واحدة لكل 50 فيديو). للفيديوهات اللي جاية من لينكات يدوية بيجيب العنوان والقناة كمان"""
+    diag = diag if diag is not None else []
+    ids = [v["id"] for v in videos if v.get("id")]
+    by = {v["id"]: v for v in videos}
+    for i in range(0, len(ids), 50):
+        try:
+            r = requests.get(API + "videos", params={"part": "snippet,contentDetails,statistics", "id": ",".join(ids[i:i + 50]),
+                                                     "key": api_key}, timeout=TIMEOUT)
+            for it in r.json().get("items") or []:
+                v = by.get(it.get("id"))
+                if not v:
+                    continue
+                sn, cd, stt = it.get("snippet") or {}, it.get("contentDetails") or {}, it.get("statistics") or {}
+                v["minutes"] = iso_minutes(cd.get("duration"))
+                v["views"] = int(stt["viewCount"]) if str(stt.get("viewCount", "")).isdigit() else None
+                for k_src, k_dst in (("title", "title"), ("channelTitle", "channel"), ("channelId", "channel_id"), ("publishedAt", "published")):
+                    if not v.get(k_dst) and sn.get(k_src):
+                        v[k_dst] = sn[k_src]
+                if not v.get("desc"):
+                    v["desc"] = (sn.get("description") or "")[:600]
+        except Exception as e:
+            diag.append(f"تفاصيل الفيديوهات تعذّرت ({type(e).__name__})")
+    return videos
+
+
+def oembed(vid, diag=None):
+    """عنوان الفيديو واسم القناة من غير أي مفتاح (للينكات اللي بتلزقها بإيدك)"""
+    diag = diag if diag is not None else []
+    try:
+        r = requests.get("https://www.youtube.com/oembed", params={"url": watch_url(vid), "format": "json"}, headers=UA, timeout=TIMEOUT)
+        if r.status_code == 200:
+            js = r.json()
+            return {"title": js.get("title", ""), "channel": js.get("author_name", "")}
+        diag.append(f"{vid}: بيانات الفيديو رجعت {r.status_code} (ممكن يكون خاص أو اتمسح)")
+    except Exception as e:
+        diag.append(f"{vid}: بيانات الفيديو تعذّرت ({type(e).__name__})")
+    return {}
+
+
+def from_links(text, api_key=None, diag=None):
+    diag = diag if diag is not None else []
+    out = []
+    for vid in links_from_text(text):
+        v = {"id": vid, "url": watch_url(vid), "title": "", "channel": "", "channel_id": "", "country": "",
+             "published": "", "desc": "", "views": None, "minutes": None, "via": "لينك إنت لزقته"}
+        if not api_key:
+            v.update(oembed(vid, diag))
+        out.append(v)
+    if api_key and out:
+        api_details(out, api_key, diag)
+    return out
+
+
+def merge_videos(*lists):
+    seen, out = set(), []
+    for lst in lists:
+        for v in lst or []:
+            if v.get("id") and v["id"] not in seen:
+                seen.add(v["id"])
+                out.append(v)
+    out.sort(key=lambda v: str(v.get("published") or ""), reverse=True)
+    return out
+
+
+# ───────── الورشة نفسها (بتتحفظ في التخزين الدائم) ─────────
+
+def new_workshop(topic, terms_text=""):
+    return {"id": "yt_" + uuid.uuid4().hex[:10], "created_at": now_iso(), "updated_at": now_iso(),
+            "topic": str(topic or "").strip(), "terms": str(terms_text or "").strip(), "videos": [],
+            "summaries": {}, "map_text": "", "verify_text": "", "checks": [], "style": "", "minutes": 7,
+            "script_text": "", "diag": []}
+
+
+def picked(ws):
+    return [v for v in ws.get("videos") or [] if v.get("picked", True)]
+
+
+def _video_lines(videos, start=1):
+    rows = []
+    for n, v in enumerate(videos, start):
+        extra = []
+        if v.get("minutes"):
+            extra.append(f"{v['minutes']} دقيقة")
+        if v.get("views"):
+            extra.append(f"{v['views']:,} مشاهدة")
+        rows.append(f"{n}) {v.get('title') or 'بدون عنوان'}\n   القناة: {v.get('channel') or 'غير معروفة'}"
+                    + (f" ({v['country']})" if v.get("country") else "")
+                    + f" · التاريخ: {fmt_date(v.get('published')) or 'غير معروف'}"
+                    + (f" · {' · '.join(extra)}" if extra else "")
+                    + f"\n   اللينك: {v.get('url')}")
+    return "\n".join(rows)
+
+
+VERIFY_RULES = """قواعد مهمة جداً:
+- فرّق دايماً بين 3 حاجات، وحط جنب كل نقطة علامتها:
+  [واقعة] = حاجة حصلت وليها دليل في الفيديو (صورة، وثيقة، تصريح رسمي متسجل).
+  [تصريح] = كلام منسوب لشخص أو جهة (اكتب مين قاله بالظبط).
+  [رأي] = رأي المذيع أو الضيف أو تحليله أو توقعه. رأي المذيع يفضل رأي، حتى لو قاله بثقة.
+- أي مصدر اتذكر في الفيديو (جريدة، وكالة، مسؤول، دراسة، مركز أبحاث، تقرير، تغريدة) اكتبه في قايمة «المصادر اللي اتذكرت»
+  باسمه زي ما اتقال، والدقيقة اللي اتقال فيها، والكلام اللي اتنسب له.
+- اكتب الدقيقة (مثلاً 04:35) جنب كل نقطة مهمة عشان أرجعلها.
+- ماتألفش ولا كلمة. لو مقدرتش تفتح الفيديو أو تسمعه، قول «مقدرتش أفتح الفيديو ده» وماتخمنش من العنوان.
+- لو الفيديو مش عن الموضوع أصلاً، قول كده في سطر واحد وكمّل."""
+
+
+def build_summary_prompt(ws, batch, batch_no, total, start_no=1):
+    topic = ws.get("topic") or "الموضوع"
+    return f"""انت محلل إعلامي شاطر بتتفرج على فيديوهات يوتيوب وتلخصها بدقة. عندي موضوع اتثار: «{topic}».
+دي الدفعة {batch_no} من {total}، وفيها {len(batch)} فيديو من قنوات مصرية وعربية. اتفرج على كل فيديو من اللينك بتاعه ولخّصه تلخيص **تفصيلي**.
+
+الفيديوهات:
+{_video_lines(batch, start_no)}
+
+لكل فيديو اكتب بالشكل ده بالظبط (عشان هلزق ردك في برنامج):
+### فيديو رقم [الرقم] — [اسم القناة]
+- المذيع/الضيوف: (الأسماء وصفاتهم لو اتقالت)
+- الفكرة الأساسية في سطرين:
+- النقط بالتفصيل (كل نقطة بعلامتها [واقعة] / [تصريح] / [رأي] والدقيقة):
+- المصادر اللي اتذكرت في الفيديو: (المصدر — الكلام المنسوب له — الدقيقة)
+- أرقام وتواريخ وأسماء اتقالت:
+- زاوية القناة: بتركز على إيه وبتتجاهل إيه، ونبرتها (مؤيدة / معارضة / محايدة) لمين وليه — من الفيديو نفسه مش من سمعة القناة.
+- أسئلة مفتوحة أو حاجات محتاجة تأكيد:
+
+{VERIFY_RULES}
+اكتب بالعامية المصرية البسيطة."""
+
+
+def build_map_prompt(ws):
+    topic = ws.get("topic") or "الموضوع"
+    parts = [f"--- ملخصات الدفعة {k} ---\n{v.strip()}" for k, v in sorted((ws.get("summaries") or {}).items(), key=lambda kv: int(kv[0]))
+             if str(v).strip()]
+    body = "\n\n".join(parts) or "(لسه مفيش ملخصات)"
+    return f"""انت محرر أخبار شاطر. معايا ملخصات تفصيلية لفيديوهات يوتيوب من قنوات مصرية وعربية عن موضوع واحد: «{topic}».
+عايز منك «خريطة الموضوع» بالعامية المصرية البسيطة:
+
+1) الموضوع ده جواه كام موضوع فرعي أو زاوية؟ لكل زاوية: اسمها، وأنهي قنوات اتكلمت فيها، وأهم اللي اتقال.
+2) فين القنوات متفقة (على الوقائع)، وفين مختلفة، وإيه بالظبط سبب الاختلاف (معلومة مختلفة ولا تفسير مختلف).
+3) معلومات اتقالت في قناة واحدة بس ومحدش أكدها.
+4) جدول القنوات: القناة — بلدها — زاويتها — نبرتها — أهم ادعاء عندها.
+5) قايمة مرقّمة «محتاجة تأكيد»: كل ادعاء مهم أو رقم أو اقتباس، ومصدره زي ما اتقال في الفيديو، وأنهي فيديو والدقيقة.
+6) الآراء: رأي مين في إيه، ومتعلّم عليها إنها [رأي] — ماتخليش رأي مذيع يتحول لمعلومة.
+7) الحاجات اللي محدش اتكلم فيها وكان المفروض تتقال (فجوات التغطية).
+
+ماتضيفش معلومات من عندك. لو حاجة مش في الملخصات قول «مش موجودة في الملخصات».
+
+الملخصات:
+{body}"""
+
+
+def build_verify_prompt(ws, extra_claims=""):
+    topic = ws.get("topic") or "الموضوع"
+    base = (ws.get("map_text") or "").strip()
+    claims = (extra_claims or "").strip()
+    more = ("ادعاءات زيادة عايز أتأكد منها:\n" + claims) if claims else ""
+    if base:
+        src = "خريطة الموضوع (فيها قايمة «محتاجة تأكيد»):\n" + base
+    else:
+        src = "ملخصات الفيديوهات:\n" + "\n\n".join(str(v) for v in (ws.get("summaries") or {}).values())
+    return f"""انت مدقق معلومات (Fact-checker) شاطر وعندك بحث على النت. الموضوع: «{topic}».
+قدامك ادعاءات ومصادر اتقالت في فيديوهات يوتيوب لقنوات مصرية وعربية. عايزك تتأكد من كل واحد فيهم:
+
+لكل ادعاء أو مصدر:
+1) دوّر على **المصدر الأصلي** نفسه (الجريدة / الوكالة / البيان الرسمي / الدراسة / التغريدة الأصلية) مش اللي نقل عنه.
+2) المصدر قال إيه بالظبط؟ (اقتباس قصير + الرابط + التاريخ)
+3) الحكم: [صح زي ما اتقال] / [صح بس متحرّف أو ناقص] / [غلط] / [ملوش أصل لقيته] / [رأي مش معلومة].
+4) لو متحرّف: إيه اللي اتغير بالظبط بين الأصل واللي اتقال في الفيديو.
+5) قد إيه متأكد (عالي / متوسط / ضعيف) وليه.
+
+وفي الآخر: جدول مختصر (الادعاء — القناة — الحكم — الرابط)، وقايمة بالحاجات اللي ينفع تتقال في سكريبت وإنت مطمّن.
+ماتحكمش من غير مصدر. اللي ملقيتش أصله قول ملقيتوش ودوّرت فين.
+
+{src}
+{more}"""
+
+
+def build_script_prompt(ws, style, minutes=7, audience="الجمهور المصري العادي"):
+    topic = ws.get("topic") or "الموضوع"
+    words = int(minutes) * 140
+    return f"""انت كاتب سكريبتات يوتيوب شاطر بالعامية المصرية. اكتب سكريبت فيديو عن: «{topic}».
+- المدة: حوالي {minutes} دقايق (تقريباً {words} كلمة).
+- الجمهور: {audience}.
+- الأسلوب: {style} — {SCRIPT_STYLES.get(style, style)}
+
+المادة اللي معاك (من قنوات يوتيوب مصرية وعربية، وبعد التأكد من المصادر):
+═══ خريطة الموضوع ═══
+{(ws.get('map_text') or '(مفيش)').strip()}
+
+═══ نتيجة التأكد من المصادر ═══
+{(ws.get('verify_text') or '(لسه ماتأكدناش — استخدم بس الحاجات المتعلّم عليها [واقعة] وقول إنها محتاجة تأكيد)').strip()}
+
+قواعد السكريبت:
+- استخدم بس المعلومات اللي حكمها [صح زي ما اتقال] أو [صح بس ناقص] (وقول الناقص). الغلط أو اللي ملوش أصل: لو هتذكره، قوله إنه اتقال ومتأكدش.
+- أي رأي (رأي مذيع أو ضيف) قوله إنه رأي وانسبه لصاحبه: «المذيع الفلاني شايف إن…».
+- اذكر مصدر كل معلومة مهمة في الكلام نفسه («حسب رويترز…»، «في بيان الخارجية…»).
+- ماتهاجمش أشخاص، وماتألفش أرقام أو اقتباسات.
+- الشكل: [المقدمة — خطّاف أول 10 ثواني] ثم [الأجزاء بعناوين] ثم [الخلاصة] ثم [سؤال للجمهور]،
+  وجنب كل جزء اقتراح صورة أو لقطة تتحط على الشاشة.
+- في الآخر: قايمة المصادر اللي اعتمدت عليها بالروابط."""
+
+
+def workshop_text(ws):
+    """الورشة كلها في ملف نصي واحد (للتنزيل)"""
+    out = [f"🎬 ورشة يوتيوب: {ws.get('topic')}", f"الكلمات: {ws.get('terms')}", f"اتعملت: {fmt_date(ws.get('created_at'))}", "",
+           "═══ الفيديوهات المختارة ═══", _video_lines(picked(ws)), ""]
+    for k, v in sorted((ws.get("summaries") or {}).items(), key=lambda kv: int(kv[0])):
+        out += [f"═══ ملخص الدفعة {k} ═══", str(v).strip(), ""]
+    for title, key in (("خريطة الموضوع", "map_text"), ("التأكد من المصادر", "verify_text"), ("السكريبت", "script_text")):
+        if (ws.get(key) or "").strip():
+            out += [f"═══ {title} ═══", ws[key].strip(), ""]
+    if ws.get("checks"):
+        out.append("═══ بحث المرصد عن المصادر ═══")
+        for c in ws["checks"]:
+            out.append(f"- {c.get('claim')} ← {c.get('result')}")
+    return "\n".join(out)
+
+
+# ───────── 🔥 مواضيع بتسخن: نفس الموضوع في قنوات كتير مرة واحدة (من غير ذكاء اصطناعي) ─────────
+# كلمات بتتكرر في عناوين الفيديوهات ومالهاش علاقة بالموضوع نفسه
+HOT_STOP = set(norm_ar(w) for w in """عاجل مباشر بث البث لايف live الان الآن اليوم امس أمس غدا اخبار أخبار الاخبار الأخبار نشرة النشرة
+موجز تقرير برنامج حلقة الحلقة لقاء حوار مع على في من عن الى إلى هل ما ماذا كيف لماذا ليه ازاي ايه بعد قبل خلال حول بين ضد
+هذا هذه ذلك تلك التي الذي الذين كل بعض جديد جديدة اول أول اخر آخر يكشف تكشف يرد ترد يعلق تعلق مصدر مصادر قناة القاهرة الإخبارية
+الجزيرة العربية الحدث الشرق سكاي نيوز عربية بي سي عربي فرانس دويتشه فيله آر تي اليوم السابع مصراوي official news breaking video full
+episode the of and in on to for with""".split())
+
+
+def title_words(title):
+    out = set()
+    for w in re.findall(r"[\w؀-ۿ]+", norm_ar(title)):
+        if len(w) < 3 or w.isdigit() or w in HOT_STOP:
+            continue
+        if w.startswith("ال") and len(w) > 4:
+            w = w[2:]
+        if w.startswith(("وال", "بال", "فال")) and len(w) > 5:
+            w = w[3:]
+        if w not in HOT_STOP and len(w) >= 3:
+            out.add(w)
+    return out
+
+
+def _display_forms(videos):
+    """الكلمة زي ما اتكتبت في العناوين (سفينة مش سفينه) عشان تتعرض للمستخدم"""
+    from collections import Counter
+    forms = {}
+    for v in videos:
+        for raw in re.findall(r"[\w\u0600-\u06FF]+", str(v.get("title") or "")):
+            for nw in title_words(raw):
+                r = re.sub("[\u064B-\u0652]", "", raw)
+                r = r[2:] if r.startswith("ال") and len(r) > 4 else r
+                r = r[3:] if r.startswith(("وال", "بال", "فال")) and len(r) > 5 else r
+                forms.setdefault(nw, Counter())[r] += 1
+    return {k: c.most_common(1)[0][0] for k, c in forms.items()}
+
+
+def hot_topics(videos, min_channels=3, max_topics=8):
+    """المواضيع اللي ظهرت في عناوين فيديوهات {min_channels} قنوات مختلفة أو أكتر. بيرجع أقوى موضوع الأول"""
+    by_word, chans_of = {}, {}
+    shown = _display_forms(videos)
+    for i, v in enumerate(videos):
+        ch = v.get("channel") or v.get("channel_id") or "?"
+        for w in title_words(v.get("title")):
+            by_word.setdefault(w, set()).add(i)
+            chans_of.setdefault(w, set()).add(ch)
+    cands = sorted((w for w, cs in chans_of.items() if len(cs) >= min_channels),
+                   key=lambda w: (len(chans_of[w]), len(by_word[w])), reverse=True)
+    topics, covered = [], []
+    for w in cands:
+        vids = by_word[w]
+        if any(len(vids & c) >= 0.7 * len(vids) for c in covered):
+            continue
+        related = [x for x in cands if x != w and len(by_word[x] & vids) >= 0.5 * min(len(by_word[x]), len(vids))]
+        words = [w] + related[:3]
+        idx = set(vids)
+        chans = sorted({videos[i].get("channel") or "?" for i in idx})
+        topics.append({"words": [shown.get(x, x) for x in words], "keys": words, "channels": chans, "n_channels": len(chans),
+                       "videos": sorted((videos[i] for i in idx), key=lambda v: str(v.get("published") or ""), reverse=True)[:12]})
+        covered.append(idx)
+        if len(topics) >= max_topics:
+            break
+    topics.sort(key=lambda t: (t["n_channels"], len(t["videos"])), reverse=True)
+    return topics
+
+
+def all_channel_videos(channels, hours=24, api_key=None, cache=None, workers=6):
+    """أحدث فيديوهات كل القنوات (بالتوازي) في آخر {hours} ساعة — من غير فلترة بموضوع"""
+    from concurrent.futures import ThreadPoolExecutor
+    cache = cache if cache is not None else {}
+    diag, status = [], {}
+
+    def one(ch):
+        d = []
+        key = ch.get("handle") or ch.get("url") or ch.get("name")
+        cid = ch.get("channel_id") or cache.get(key) or resolve_channel(ch.get("handle") or ch.get("url"), api_key, d)
+        if not cid:
+            return ch, key, None, [], d
+        return ch, key, cid, channel_videos(cid, ch.get("name", ""), ch.get("country", ""), d), d
+
+    out = []
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=int(hours))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for ch, key, cid, vids, d in ex.map(one, channels):
+            diag += d
+            if not cid:
+                status[ch.get("name", key)] = "❌ مش لاقي القناة"
+                continue
+            cache[key] = cid
+            fresh = []
+            for v in vids:
+                try:
+                    if datetime.fromisoformat(str(v["published"]).replace("Z", "+00:00")) >= cutoff:
+                        fresh.append(v)
+                except Exception:
+                    pass
+            status[ch.get("name", key)] = f"✅ {len(fresh)} فيديو في آخر {hours} ساعة"
+            out += fresh
+    return out, status, diag
+
+
+def topic_name(topic):
+    return " / ".join(topic.get("words", [])[:3])
+
+
+# ───────── 📤 نتيجة الورشة ← «الملفات والخيوط» ─────────
+
+def split_summaries(ws):
+    """ملخص كل فيديو لوحده من ردود جيميناي (### فيديو رقم N — …). المفتاح = رقم الفيديو في القايمة المختارة"""
+    out = {}
+    for _k, txt in sorted((ws.get("summaries") or {}).items(), key=lambda kv: int(kv[0])):
+        parts = re.split(r"^\s*#{2,4}\s*فيديو\s*(?:رقم)?\s*\[?(\d+)\]?", str(txt or ""), flags=re.M)
+        for i in range(1, len(parts) - 1, 2):
+            body = parts[i + 1].strip(" —-\n")
+            if body:
+                out[int(parts[i])] = body
+    return out
+
+
+def to_posts(ws, scope="pol"):
+    """كل فيديو مختار بيبقى «منشور» من منصة يوتيوب في الملفات والخيوط (بيتعامل كادعاءات محتاجة تحقق، مش أخبار مؤكدة)"""
+    per = split_summaries(ws)
+    out = []
+    for n, v in enumerate(picked(ws), 1):
+        summ = per.get(n) or v.get("desc") or ""
+        day = str(v.get("published") or now_iso())[:10]
+        text = f"[ورشة يوتيوب: {ws.get('topic', '')}] {v.get('title', '')}"
+        if summ:
+            text += "\n" + summ[:3000]
+        out.append({"date": day, "platform": "يوتيوب", "author": v.get("channel") or "قناة يوتيوب", "text": text.strip(),
+                    "url": v.get("url", ""), "country": v.get("country", ""), "scope": scope,
+                    "yt_ws": ws.get("id"), "yt_vid": v.get("id")})
+    return out

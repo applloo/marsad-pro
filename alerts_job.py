@@ -8,6 +8,7 @@
   egypt    خبر جديد في الشأن المصري فيه كلمة من كلمات مصر بتاعتك
   daily    التقرير اليومي جاهز
   job      البحث الشامل خلص أو فشل
+  yt_hot   🔥 موضوع بيسخن: نفس الموضوع في عناوين فيديوهات قنوات يوتيوب كتير (ورشة يوتيوب، من 9.18)
 """
 import hashlib
 import json
@@ -18,11 +19,12 @@ from datetime import datetime, timedelta, timezone
 
 import core
 import store
+import youtube_workshop as yw
 from sources import ARABIC, EGYPT, ISRAEL, REGION, UK, USA
 
 CFG, OUT = "marsad_alerts_cfg.json", "marsad_alerts.json"
 KEEP = 150
-DEFAULT_CFG = {"keywords": "", "egypt_keywords": "", "cats": {"keyword": True, "warning": True, "egypt": True, "daily": True, "job": True},
+DEFAULT_CFG = {"keywords": "", "egypt_keywords": "", "cats": {"keyword": True, "warning": True, "egypt": True, "daily": True, "job": True, "yt_hot": True},
                "max_per_run": 8}
 
 
@@ -76,6 +78,27 @@ def keyword_alerts(words, groups, cat, max_items, seen):
         out.append({"id": _id(a["url"]), "cat": cat, "title": title[:200],
                     "body": f"{a.get('domain', '')} · " + ("، ".join(w for w in words if w.lower() in (a.get("title", "") + " " + a.get("title_ar", "")).lower())[:80] or "من كلماتك"),
                     "url": a["url"], "at": now_iso()})
+    return out
+
+
+def yt_hot_alerts(tok, gid, min_channels, seen, max_items=3):
+    """🔥 موضوع ظهر في عناوين فيديوهات {min_channels} قنوات أو أكتر في آخر 6 ساعات. إشعار واحد لكل موضوع في اليوم"""
+    data = store.load(tok, gid)
+    chans = [dict(c) for c in yw.DEFAULT_CHANNELS] + list(data.get("yt_channels") or [])
+    cache = dict(data.get("yt_channel_ids") or {})
+    vids, status, diag = yw.all_channel_videos(chans, 6, None, cache)
+    print(f"يوتيوب: {len(vids)} فيديو من {sum(1 for x in status.values() if x.startswith('✅'))} قناة", flush=True)
+    for d in diag[:10]:
+        print("  ", d, flush=True)
+    today = datetime.now(core.TZ).strftime("%Y-%m-%d")
+    out = []
+    for t in yw.hot_topics(vids, min_channels)[:max_items]:
+        i = _id("yt_hot", today, *sorted(t.get("keys", t["words"])[:2]))
+        if i in seen:
+            continue
+        out.append({"id": i, "cat": "yt_hot", "title": f"🔥 موضوع بيسخن في يوتيوب: {yw.topic_name(t)}"[:200],
+                    "body": f"في {t['n_channels']} قنوات: " + "، ".join(t["channels"][:5]) + " · اعمل ورشة عنه من «ورشة يوتيوب»",
+                    "url": (t["videos"][0].get("url") if t["videos"] else ""), "section": "library", "at": now_iso()})
     return out
 
 
@@ -136,6 +159,12 @@ def main():
                 new.append({"id": i, "cat": "job", "title": title, "body": body, "url": "", "section": "ops", "at": now_iso()})
         except Exception as e:
             print("job alert failed", e, flush=True)
+
+    if cats.get("yt_hot"):
+        try:
+            new += yt_hot_alerts(tok, gid, int(cfg.get("yt_hot_min") or 4), seen)
+        except Exception as e:
+            print("youtube hot alerts failed", e, flush=True)
 
     items = new + items
     out = {"updated": now_iso(), "items": items[:KEEP], "seen": list((seen | {x["id"] for x in new}))[-2000:]}

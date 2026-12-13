@@ -1,0 +1,392 @@
+# -*- coding: utf-8 -*-
+"""شاشة 🎬 ورشة يوتيوب (المكتبة ← ورشة يوتيوب). المنطق كله في youtube_workshop.py.
+ctx من app.py: S, persist, persist_on, pw, api_key, search_sources(source_name, claim, days)"""
+import hashlib
+import html
+import uuid
+
+import youtube_workshop as yw
+
+
+
+def _k(*parts):
+    return "yt_" + hashlib.md5("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:12]
+
+
+def _save(st, ctx, ws, msg="✅ اتحفظ"):
+    ws["updated_at"] = yw.now_iso()
+    ok = ctx["persist"]() if ctx.get("persist_on") else None
+    if ok is False:
+        st.warning("⚠️ اتحفظ هنا بس، والحفظ الدائم ماتمّش (شوف رسالة التخزين فوق في الصفحة).")
+    else:
+        st.toast(msg)
+
+
+def _all_channels(store):
+    out = [dict(c, custom=False) for c in yw.DEFAULT_CHANNELS]
+    out += [dict(c, custom=True) for c in store.get("yt_channels") or []]
+    return out
+
+
+def _video_card(v):
+    meta = [f"📺 {html.escape(v.get('channel') or 'قناة غير معروفة')}" + (f" ({html.escape(v['country'])})" if v.get("country") else ""),
+            f"🕒 {html.escape(yw.fmt_date(v.get('published')))}" if v.get("published") else "",
+            f"⏱️ {v['minutes']} دقيقة" if v.get("minutes") else "",
+            f"👁️ {v['views']:,}" if v.get("views") else "",
+            f"📥 {html.escape(v.get('via') or '')}"]
+    return (f"<img class='thumb' src='{yw.thumb_url(v['id'])}' loading='lazy' referrerpolicy='no-referrer' "
+            "onerror=\"this.style.display='none'\" alt=''>"
+            f"<div class='title'><a href='{html.escape(v['url'], quote=True)}' target='_blank'>{html.escape(v.get('title') or v['url'])}</a></div>"
+            f"<div class='meta'>{' · '.join(m for m in meta if m)}</div><div style='clear:both'></div>")
+
+
+def render(st, ctx):
+    S = ctx["S"]
+    store = S()
+    store.setdefault("yt_workshops", [])
+    store.setdefault("yt_channels", [])
+    wss = store["yt_workshops"]
+    pw = ctx["pw"]
+
+    st.markdown("### 🎬 ورشة يوتيوب: موضوع واحد من كل القنوات")
+    st.caption("موضوع اتثار ← نجمع فيديوهات القنوات المصرية والعربية عنه ← جيميناي يلخص كل فيديو (واقعة / تصريح / رأي المذيع + المصادر) "
+               "← خريطة المواضيع ← نتأكد من المصادر ← تختار أسلوب السكريبت. كل البرومبتات بتتنسخ وتتلزق في جيميناي، فمفيش أي تكلفة.")
+    if not ctx.get("persist_on"):
+        st.info("ℹ️ التخزين الدائم مش شغال: الورشة هتفضل موجودة لحد ما تقفل الصفحة بس.")
+
+    _hot_box(st, ctx, store, wss)
+
+    # ───── اختيار الورشة ─────
+    labels = ["➕ ورشة جديدة"] + [f"🎬 {w.get('topic') or 'بدون اسم'} · {yw.fmt_date(w.get('created_at'))[:10]}" for w in wss]
+    ids = [None] + [w["id"] for w in wss]
+    active = st.session_state.get("yt_active")
+    idx = ids.index(active) if active in ids else (1 if wss else 0)
+    choice = st.selectbox("📂 الورشة", labels, index=idx)
+    new_active = ids[labels.index(choice)]
+    if new_active != active:
+        st.session_state["yt_active"] = new_active
+
+    if new_active is None:
+        with st.container(border=True):
+            st.markdown("#### 1️⃣ الموضوع")
+            topic = st.text_input("📝 الموضوع اللي اتثار", key="yt_new_topic", placeholder="مثال: الحوثيين وسفن البحر الأحمر")
+            terms = st.text_input("🔑 كلمات البحث في عناوين الفيديوهات (افصل بينها بفاصلة)", key="yt_new_terms",
+                                  placeholder="الحوثيين، البحر الأحمر، سفينة")
+            st.caption("الكلمات دي هي اللي بندوّر بيها في عناوين الفيديوهات. حط أكتر من صيغة: «الحوثي، الحوثيين، أنصار الله».")
+            if st.button("🚀 ابدأ الورشة", type="primary", use_container_width=True, key="yt_create"):
+                if not topic.strip():
+                    st.warning("اكتب الموضوع الأول.")
+                else:
+                    ws = yw.new_workshop(topic, terms or topic)
+                    wss.insert(0, ws)
+                    st.session_state["yt_active"] = ws["id"]
+                    _save(st, ctx, ws, "✅ الورشة اتعملت")
+                    st.rerun()
+        return
+
+    ws = next(w for w in wss if w["id"] == new_active)
+    wid = ws["id"]
+    with st.container(border=True):
+        st.markdown(f"#### 1️⃣ الموضوع: {html.escape(ws.get('topic') or '')}")
+        t1 = st.text_input("📝 الموضوع", value=ws.get("topic", ""), key=_k(wid, "topic"))
+        t2 = st.text_input("🔑 كلمات البحث (افصل بفاصلة)", value=ws.get("terms", ""), key=_k(wid, "terms"))
+        if (t1, t2) != (ws.get("topic", ""), ws.get("terms", "")):
+            if st.button("💾 احفظ التعديل", key=_k(wid, "save_topic")):
+                ws["topic"], ws["terms"] = t1.strip(), t2.strip()
+                _save(st, ctx, ws)
+                st.rerun()
+
+    _step_collect(st, ctx, store, ws)
+    vids = yw.picked(ws)
+    if not vids:
+        st.info("👆 هات فيديوهات واختار اللي عايزه، وبعدين هتظهر خطوات التلخيص.")
+        _tools(st, ctx, wss, ws)
+        return
+    _step_summaries(st, ctx, ws, vids, pw)
+    _step_map(st, ctx, ws, pw)
+    _step_verify(st, ctx, ws, pw)
+    _step_script(st, ctx, ws, pw)
+    _tools(st, ctx, wss, ws)
+
+
+def _hot_box(st, ctx, store, wss):
+    """🔥 مواضيع بتسخن: نفس الموضوع في قنوات كتير مرة واحدة"""
+    with st.expander("🔥 مواضيع بتسخن دلوقتي في القنوات", expanded=False):
+        st.caption("المرصد بيبص على آخر فيديوهات كل القنوات اللي في القايمة، ولو نفس الموضوع ظهر في كذا قناة مرة واحدة يبقى بيسخن. "
+                   "ومن هنا تعمل ورشة عنه بدوسة. (والإشعار بيوصلك كمان على الموبايل لو فعّلته في إعدادات الإشعارات)")
+        hours = st.radio("في آخر", [6, 12, 24, 48], index=2, horizontal=True, key="yt_hot_h", format_func=lambda h: f"{h} ساعة")
+        mn = st.radio("الموضوع يبقى سخن لو ظهر في", [2, 3, 4, 5], index=1, horizontal=True, key="yt_hot_n",
+                      format_func=lambda n: f"{n} قنوات أو أكتر")
+        if st.button("🔥 دوّر على المواضيع اللي بتسخن", key="yt_hot_go", use_container_width=True, type="primary"):
+            with st.spinner("ببص على آخر فيديوهات كل القنوات…"):
+                vids, status, diag = yw.all_channel_videos(_all_channels(store), hours, ctx.get("api_key"),
+                                                          store.setdefault("yt_channel_ids", {}))
+            st.session_state["yt_hot"] = {"topics": yw.hot_topics(vids, mn), "n": len(vids), "status": status, "diag": diag,
+                                          "hours": hours}
+            if ctx.get("persist_on"):
+                ctx["persist"]()  # بيحفظ أرقام القنوات اللي اتعرفت (الإشعارات على GitHub بتستعملها)
+        hot = st.session_state.get("yt_hot")
+        if not hot:
+            return
+        st.caption(f"اتفرّجت على {hot['n']} فيديو من {sum(1 for x in hot['status'].values() if x.startswith('✅'))} قناة في آخر {hot['hours']} ساعة.")
+        if not hot["topics"]:
+            st.info("مفيش موضوع ظهر في القنوات بالعدد ده. جرّب عدد قنوات أقل أو فترة أطول.")
+        for i, t in enumerate(hot["topics"]):
+            with st.container(border=True):
+                st.markdown(f"**🔥 {html.escape(yw.topic_name(t))}** — في **{t['n_channels']} قنوات**: {html.escape('، '.join(t['channels']))}")
+                for v in t["videos"][:4]:
+                    st.markdown(f"- [{html.escape(v.get('title') or v['url'])}]({v['url']}) · {html.escape(v.get('channel') or '')}")
+                if st.button("🎬 اعمل ورشة عن الموضوع ده", key=f"yt_hot_ws_{i}", use_container_width=True):
+                    ws = yw.new_workshop(yw.topic_name(t), "، ".join(t["words"]))
+                    ws["videos"] = [dict(v, picked=True) for v in t["videos"]]
+                    wss.insert(0, ws)
+                    st.session_state["yt_active"] = ws["id"]
+                    _save(st, ctx, ws, "✅ الورشة اتعملت وفيها فيديوهات الموضوع")
+                    st.rerun()
+        if hot.get("diag"):
+            with st.expander("🔍 تشخيص"):
+                st.code("\n".join(hot["diag"][:40]) + "\n\n" + "\n".join(f"{k}: {v}" for k, v in hot["status"].items()), language=None)
+
+
+def _step_collect(st, ctx, store, ws):
+    wid = ws["id"]
+    api_key = ctx.get("api_key")
+    with st.container(border=True):
+        st.markdown("#### 2️⃣ هات الفيديوهات")
+        how = st.radio("منين؟", ["📺 قنوات بعينها", "🌐 بحث عام في كل يوتيوب", "📺 + 🌐 الاتنين"], horizontal=True, key=_k(wid, "how"))
+        period = st.radio("📅 الفترة", list(yw.PERIODS), index=2, horizontal=True, key=_k(wid, "period"))
+        days = yw.PERIODS[period]
+        mode = "all" if st.radio("العنوان لازم يكون فيه", ["أي كلمة من كلماتك", "كل كلماتك"], horizontal=True,
+                                 key=_k(wid, "mode")).startswith("كل") else "any"
+        terms = yw.split_terms(ws.get("terms") or ws.get("topic"))
+
+        chans = _all_channels(store)
+        chosen = []
+        if not how.startswith("🌐"):
+            names = [c["name"] for c in chans]
+            pick = st.multiselect("📺 القنوات", names, default=names, key=_k(wid, "chans"))
+            chosen = [c for c in chans if c["name"] in pick]
+            with st.expander("➕ ضيف قناة (أو صلّح قناة مش لاقيها)"):
+                c_name = st.text_input("اسم القناة بالعربي", key=_k(wid, "c_name"))
+                c_link = st.text_input("لينك القناة أو اسم حسابها (@…)", key=_k(wid, "c_link"),
+                                       placeholder="https://www.youtube.com/@youm7")
+                c_country = st.text_input("بلدها", key=_k(wid, "c_country"), placeholder="مصر")
+                if st.button("➕ ضيفها", key=_k(wid, "c_add")):
+                    if not c_name.strip() or not c_link.strip():
+                        st.warning("اكتب اسم القناة ولينكها.")
+                    else:
+                        store["yt_channels"].append({"id": "ych_" + uuid.uuid4().hex[:8], "name": c_name.strip(),
+                                                     "handle": c_link.strip(), "country": c_country.strip(), "group": "مضافة"})
+                        _save(st, ctx, ws, "✅ القناة اتضافت")
+                        st.rerun()
+                custom = store.get("yt_channels") or []
+                if custom:
+                    rm = st.selectbox("شيل قناة من اللي ضفتها", ["—"] + [c["name"] for c in custom], key=_k(wid, "c_rm"))
+                    if rm != "—" and st.checkbox(f"متأكد إني أشيل «{rm}»؟", key=_k(wid, "c_rm_ok")):
+                        if st.button("🗑️ شيلها", key=_k(wid, "c_rm_btn")):
+                            store["yt_channels"] = [c for c in custom if c["name"] != rm]
+                            _save(st, ctx, ws, "اتشالت")
+                            st.rerun()
+        if not how.startswith("📺 قنوات"):
+            if api_key:
+                st.caption("🌐 البحث العام شغال بمفتاح يوتيوب (مجاني: حوالي 100 بحث في اليوم).")
+            else:
+                st.info("🌐 البحث العام في كل يوتيوب محتاج «مفتاح يوتيوب» مجاني يتحط مرة واحدة في إعدادات المرصد. "
+                        "لحد ما يتحط: افتح البحث الجاهز ده في يوتيوب، وانسخ لينكات الفيديوهات اللي عاجباك والزقها تحت.")
+                st.link_button("🔎 افتح البحث في يوتيوب", yw.youtube_search_link(ws.get("topic") or " ".join(terms), days),
+                               use_container_width=True)
+        pasted = st.text_area("🔗 لينكات فيديوهات تلزقها بإيدك (لينك في كل سطر، أو أي نص فيه لينكات)", height=90, key=_k(wid, "paste"))
+
+        if st.button("🔎 هات الفيديوهات", type="primary", use_container_width=True, key=_k(wid, "go")):
+            diag, new = [], []
+            status = {}
+            with st.spinner("بجمع الفيديوهات…"):
+                if chosen:
+                    v1, status, d1 = yw.from_channels(chosen, terms, days, mode, api_key, store.setdefault("yt_channel_ids", {}))
+                    new += v1
+                    diag += d1
+                if not how.startswith("📺 قنوات") and api_key:
+                    v2 = yw.api_search(ws.get("topic") or " ".join(terms), api_key, days, diag=diag)
+                    new += v2  # بحث يوتيوب نفسه بيرتّب حسب الأقرب للموضوع
+                if api_key and new:
+                    yw.api_details(new, api_key, diag)
+                if pasted.strip():
+                    new += yw.from_links(pasted, api_key, diag)
+            old = {v["id"]: v for v in ws.get("videos") or []}
+            for v in new:
+                v["picked"] = old.get(v["id"], {}).get("picked", True)
+            ws["videos"] = yw.merge_videos(new, list(old.values()))
+            ws["channel_status"] = status
+            ws["diag"] = (diag + ws.get("diag", []))[:60]
+            _save(st, ctx, ws, f"✅ لقيت {len(new)} فيديو")
+            st.rerun()
+
+        if ws.get("channel_status"):
+            with st.expander("📋 حالة كل قناة في آخر جمع"):
+                for name, stt in ws["channel_status"].items():
+                    st.markdown(f"- **{html.escape(name)}**: {stt}")
+
+        videos = ws.get("videos") or []
+        if videos:
+            n_pick = len(yw.picked(ws))
+            st.markdown(f"**عندك {len(videos)} فيديو · مختار منهم {n_pick}** (شيل العلامة من أي فيديو مش عايزه)")
+            c1, c2, c3 = st.columns(3)
+            if c1.button("✅ اختار الكل", key=_k(wid, "all"), use_container_width=True):
+                for v in videos:
+                    v["picked"] = True
+                _save(st, ctx, ws)
+                st.rerun()
+            if c2.button("⬜ شيل الكل", key=_k(wid, "none"), use_container_width=True):
+                for v in videos:
+                    v["picked"] = False
+                _save(st, ctx, ws)
+                st.rerun()
+            if c3.button("🧹 امسح غير المختارة", key=_k(wid, "drop"), use_container_width=True):
+                ws["videos"] = [v for v in videos if v.get("picked", True)]
+                _save(st, ctx, ws, "اتمسحت")
+                st.rerun()
+            changed = False
+            for v in videos:
+                with st.container(border=True):
+                    st.markdown(_video_card(v), unsafe_allow_html=True)
+                    val = st.checkbox("مختار", value=v.get("picked", True), key=_k(wid, "pick", v["id"]))
+                    if val != v.get("picked", True):
+                        v["picked"] = val
+                        changed = True
+            if changed:
+                _save(st, ctx, ws, "✅ الاختيار اتحفظ")
+
+
+def _paste_box(st, ctx, ws, field, label, key, height=220, sub=None):
+    cur = (ws.get(field) or {}).get(sub, "") if sub is not None else ws.get(field, "")
+    txt = st.text_area(label, value=cur, height=height, key=key)
+    if txt != cur and st.button("💾 احفظ رد جيميناي", key=key + "_s", type="primary"):
+        if sub is not None:
+            ws.setdefault(field, {})[sub] = txt
+        else:
+            ws[field] = txt
+        _save(st, ctx, ws)
+        st.rerun()
+
+
+def _copy_hint(st):
+    st.caption("📋 انسخ البرومبت من علامة النسخ اللي فوق على الشمال في المربع، والزقه في جيميناي، وبعدين الزق الرد تحت.")
+
+
+def _step_summaries(st, ctx, ws, vids, pw):
+    wid = ws["id"]
+    with st.container(border=True):
+        st.markdown("#### 3️⃣ جيميناي يلخص الفيديوهات")
+        size = st.radio("كام فيديو في كل دفعة؟", [3, 5, 8], index=1, horizontal=True, key=_k(wid, "bsize"),
+                        help="جيميناي بيدقق أكتر لما الدفعة صغيرة. 5 مناسبة.")
+        groups = yw.batches(vids, size)
+        done = sum(1 for i in range(1, len(groups) + 1) if str((ws.get("summaries") or {}).get(str(i), "")).strip())
+        st.progress(done / max(1, len(groups)), text=f"خلصت {done} من {len(groups)} دفعة")
+        start = 1
+        for i, b in enumerate(groups, 1):
+            has = bool(str((ws.get("summaries") or {}).get(str(i), "")).strip())
+            with st.expander(f"{'✅' if has else '⏳'} الدفعة {i} (فيديو {start} لـ {start + len(b) - 1})", expanded=not has and i == done + 1):
+                st.code(pw(yw.build_summary_prompt(ws, b, i, len(groups), start)), language=None)
+                _copy_hint(st)
+                _paste_box(st, ctx, ws, "summaries", f"📥 رد جيميناي على الدفعة {i}", _k(wid, "sum", i, size), sub=str(i))
+            start += len(b)
+
+
+def _step_map(st, ctx, ws, pw):
+    wid = ws["id"]
+    if not any(str(v).strip() for v in (ws.get("summaries") or {}).values()):
+        return
+    with st.container(border=True):
+        st.markdown("#### 4️⃣ خريطة الموضوع (الزوايا ومين متفق مع مين)")
+        with st.expander("📋 برومبت الخريطة", expanded=not (ws.get("map_text") or "").strip()):
+            st.code(pw(yw.build_map_prompt(ws)), language=None)
+            _copy_hint(st)
+        _paste_box(st, ctx, ws, "map_text", "📥 رد جيميناي (الخريطة)", _k(wid, "map"), height=260)
+
+
+def _step_verify(st, ctx, ws, pw):
+    wid = ws["id"]
+    if not (ws.get("map_text") or "").strip() and not any(str(v).strip() for v in (ws.get("summaries") or {}).values()):
+        return
+    with st.container(border=True):
+        st.markdown("#### 5️⃣ التأكد من المصادر اللي اتذكرت")
+        st.caption("طريقتين: (أ) المرصد يدوّر بنفسه في الجرايد اللي عنده، (ب) برومبت تحقق لجيميناي يدوّر على أصل كل كلام.")
+        st.markdown("**(أ) دوّر في مصادر المرصد**")
+        claim = st.text_input("الكلام اللي اتقال (باختصار)", key=_k(wid, "cl"), placeholder="الحوثيين استهدفوا سفينة يونانية")
+        src = st.text_input("المصدر اللي اتذكر (اسم الجريدة أو الوكالة) — سيبه فاضي لو مش معروف", key=_k(wid, "cs"),
+                            placeholder="رويترز")
+        days = st.radio("في آخر", [3, 7, 14, 30], index=1, horizontal=True, key=_k(wid, "cd"), format_func=lambda d: f"{d} يوم")
+        if st.button("🔎 دوّر في مصادر المرصد", key=_k(wid, "cgo"), use_container_width=True):
+            if not claim.strip():
+                st.warning("اكتب الكلام اللي عايز تتأكد منه.")
+            else:
+                with st.spinner("بدوّر…"):
+                    items, notes, where = ctx["search_sources"](src, claim, days)
+                res = f"لقيت {len(items)} خبر في: {'، '.join(where[:6])}" if items else f"ملقيتش حاجة في: {'، '.join(where[:6])}"
+                ws.setdefault("checks", []).insert(0, {"claim": claim.strip(), "source": src.strip(), "result": res,
+                                                       "items": [{"title": a.get("title_ar") or a.get("title"), "url": a.get("url"),
+                                                                  "domain": a.get("domain"), "date": a.get("seendate")} for a in items[:8]]})
+                ws["checks"] = ws["checks"][:30]
+                _save(st, ctx, ws, res)
+                st.rerun()
+        for c in (ws.get("checks") or [])[:10]:
+            with st.expander(f"{'🟢' if c.get('items') else '⚪'} {c.get('claim')} — {c.get('source') or 'مصدر غير محدد'}"):
+                st.caption(c.get("result", ""))
+                for a in c.get("items") or []:
+                    st.markdown(f"- [{html.escape(str(a.get('title') or a.get('url')))}]({a.get('url')}) · {html.escape(str(a.get('domain') or ''))}")
+        st.markdown("**(ب) برومبت التحقق لجيميناي**")
+        extra = st.text_area("ادعاءات زيادة عايز تتأكد منها (اختياري)", height=80, key=_k(wid, "vx"))
+        with st.expander("📋 برومبت التحقق", expanded=not (ws.get("verify_text") or "").strip()):
+            st.code(pw(yw.build_verify_prompt(ws, extra)), language=None)
+            _copy_hint(st)
+        _paste_box(st, ctx, ws, "verify_text", "📥 رد جيميناي (نتيجة التحقق)", _k(wid, "ver"), height=240)
+
+
+def _step_script(st, ctx, ws, pw):
+    wid = ws["id"]
+    if not (ws.get("map_text") or "").strip():
+        return
+    with st.container(border=True):
+        st.markdown("#### 6️⃣ أسلوب السكريبت")
+        styles = list(yw.SCRIPT_STYLES)
+        style = st.radio("الأسلوب", styles, index=styles.index(ws["style"]) if ws.get("style") in styles else 0, key=_k(wid, "style"))
+        st.caption(yw.SCRIPT_STYLES[style])
+        mins = st.radio("المدة", [3, 5, 7, 9, 12, 15], index=2, horizontal=True, key=_k(wid, "mins"), format_func=lambda m: f"{m} دقايق")
+        aud = st.text_input("الجمهور", value="الجمهور المصري العادي", key=_k(wid, "aud"))
+        if (style, mins) != (ws.get("style"), ws.get("minutes")):
+            ws["style"], ws["minutes"] = style, mins
+        with st.expander("📋 برومبت السكريبت", expanded=not (ws.get("script_text") or "").strip()):
+            st.code(pw(yw.build_script_prompt(ws, style, mins, aud)), language=None)
+            _copy_hint(st)
+        _paste_box(st, ctx, ws, "script_text", "📥 السكريبت النهائي (الزقه هنا عشان يتحفظ)", _k(wid, "scr"), height=280)
+
+
+def _tools(st, ctx, wss, ws):
+    wid = ws["id"]
+    with st.container(border=True):
+        st.markdown("#### 🧰 الورشة كلها")
+        st.download_button("⬇️ نزّل الورشة كلها في ملف نصي", ctx["pw"](yw.workshop_text(ws)),
+                           file_name=f"youtube_workshop_{wid}.txt", mime="text/plain", use_container_width=True, key=_k(wid, "dl"))
+        st.markdown("**📤 ابعت الورشة للملفات والخيوط**")
+        st.caption("كل فيديو مختار هيدخل «الملفات والخيوط» كمنشور من يوتيوب ومعاه ملخصه، فيتربط مع الأخبار والجرايد في نفس الموضوع. "
+                   "وبيتعامل كادعاء محتاج تحقق، مش كخبر مؤكد. ولو بعتّ تاني، النسخة القديمة بتتبدل مش بتتكرر.")
+        scope = st.radio("تروح فين؟", ["🌍 الملفات السياسية (المنطقة)", "🇪🇬 الشأن المصري"], horizontal=True, key=_k(wid, "scope"))
+        mk = st.checkbox("📁 واعمل كمان «ملف متابعة» بنفس اسم الموضوع وكلماته (عشان الأخبار الجديدة تتجمع فيه لوحدها)", value=True,
+                         key=_k(wid, "mkfile"))
+        if st.button("📤 ابعت للملفات والخيوط", key=_k(wid, "send"), use_container_width=True, type="primary"):
+            msg = ctx["to_dossiers"](ws, "eg" if scope.startswith("🇪🇬") else "pol", mk)
+            ws["sent_to"] = {"scope": scope, "at": yw.now_iso()}
+            _save(st, ctx, ws, msg)
+            st.success(msg)
+        if ws.get("sent_to"):
+            st.caption(f"آخر مرة اتبعتت: {ws['sent_to']['scope']} · {yw.fmt_date(ws['sent_to']['at'])}")
+        if ws.get("diag"):
+            with st.expander("🔍 تشخيص الجمع (ابعته لـ Claude لو حاجة مش شغالة)"):
+                st.code("\n".join(ws["diag"]), language=None)
+        if st.checkbox("🗑️ عايز أمسح الورشة دي خالص", key=_k(wid, "del_ok")):
+            st.warning("المسح نهائي ومفيش رجوع.")
+            if st.button("🗑️ امسحها نهائي", key=_k(wid, "del")):
+                wss[:] = [w for w in wss if w["id"] != wid]
+                st.session_state["yt_active"] = wss[0]["id"] if wss else None
+                _save(st, ctx, ws, "اتمسحت")
+                st.rerun()
