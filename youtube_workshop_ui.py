@@ -2,11 +2,31 @@
 """شاشة 🎬 ورشة يوتيوب (المكتبة ← ورشة يوتيوب). المنطق كله في youtube_workshop.py.
 ctx من app.py: S, persist, persist_on, pw, api_key, search_sources(source_name, claim, days)"""
 import hashlib
+from datetime import date, datetime, timedelta
 import html
 import uuid
 
 import youtube_workshop as yw
 
+
+
+CUSTOM = "📅 من تاريخ معين"
+
+
+def _parse_day(s):
+    try:
+        return date.fromisoformat(str(s)[:10]) if s else None
+    except Exception:
+        return None
+
+
+def _days_ar(n, till_today=True):
+    if n <= 1:
+        return "النهاردة بس" if till_today else "يوم واحد"
+    if n == 2:
+        return "آخر يومين" if till_today else "يومين"
+    word = "أيام" if n <= 10 else "يوم"
+    return f"آخر {n} {word}" if till_today else f"{n} {word}"
 
 
 def _k(*parts):
@@ -333,8 +353,25 @@ def _step_collect(st, ctx, store, ws):
     with st.container(border=True):
         st.markdown("#### 2️⃣ هات الفيديوهات")
         how = st.radio("منين؟", ["📺 قنوات بعينها", "🌐 بحث عام في كل يوتيوب", "📺 + 🌐 الاتنين"], horizontal=True, key=_k(wid, "how"))
-        period = st.radio("📅 الفترة", list(yw.PERIODS), index=2, horizontal=True, key=_k(wid, "period"))
-        days = yw.PERIODS[period]
+        opts = list(yw.PERIODS) + [CUSTOM]
+        period = st.radio("📅 الفترة", opts, index=opts.index(ws["period_choice"]) if ws.get("period_choice") in opts else 2,
+                          horizontal=True, key=_k(wid, "period"))
+        since = until = None
+        if period == CUSTOM:
+            today = datetime.now(yw.CAIRO).date()
+            d_from0 = _parse_day(ws.get("date_from")) or (today - timedelta(days=6))
+            d_to0 = _parse_day(ws.get("date_to")) or today
+            c1, c2 = st.columns(2)
+            d1 = c1.date_input("من تاريخ (بداية الموضوع)", value=min(d_from0, today), max_value=today, format="DD/MM/YYYY",
+                               key=_k(wid, "dfrom"))
+            d2 = c2.date_input("لحد تاريخ", value=min(d_to0, today), max_value=today, format="DD/MM/YYYY", key=_k(wid, "dto"))
+            since, until, days = yw.date_range(d1, d2)
+            lo, hi = min(d1, d2), max(d1, d2)
+            st.info(f"📅 يعني **{_days_ar(days, hi == today)}**" + ("" if hi == today else f" (من {lo:%d/%m} لـ {hi:%d/%m})"))
+            dates = (str(lo), str(hi))
+        else:
+            days = yw.PERIODS[period]
+            dates = (None, None)
         mode = "all" if st.radio("العنوان لازم يكون فيه", ["أي كلمة من كلماتك", "كل كلماتك"], horizontal=True,
                                  key=_k(wid, "mode")).startswith("كل") else "any"
         terms = yw.split_terms(ws.get("terms") or ws.get("topic"))
@@ -381,7 +418,8 @@ def _step_collect(st, ctx, store, ws):
             status = {}
             with st.spinner("بجمع الفيديوهات…"):
                 if chosen:
-                    v1, status, d1 = yw.from_channels(chosen, terms, days, mode, api_key, store.setdefault("yt_channel_ids", {}))
+                    v1, status, d1 = yw.from_channels(chosen, terms, days, mode, api_key, store.setdefault("yt_channel_ids", {}),
+                                                      since, until)
                     new += v1
                     diag += d1
                 keys = list(ctx.get("api_keys") or [])
@@ -393,7 +431,7 @@ def _step_collect(st, ctx, store, ws):
 
                 if not how.startswith("📺 قنوات") and keys:
                     q = ws.get("topic") or " ".join(terms)
-                    v2, used = yw.with_keys(list(keys), lambda k: yw.api_search(q, k, days, diag=diag), _out, diag)
+                    v2, used = yw.with_keys(list(keys), lambda k: yw.api_search(q, k, days, diag=diag, since=since, until=until), _out, diag)
                     new += v2 or []  # بحث يوتيوب نفسه بيرتّب حسب الأقرب للموضوع
                     if used:
                         diag.insert(0, f"🔑 البحث العام اشتغل بمفتاح «{used}»")
@@ -406,6 +444,7 @@ def _step_collect(st, ctx, store, ws):
                 v["picked"] = old.get(v["id"], {}).get("picked", True)
             ws["videos"] = yw.merge_videos(new, list(old.values()))
             ws["channel_status"] = status
+            ws["period_choice"], (ws["date_from"], ws["date_to"]) = period, dates
             ws["diag"] = (diag + ws.get("diag", []))[:60]
             _save(st, ctx, ws, f"✅ لقيت {len(new)} فيديو")
             st.rerun()

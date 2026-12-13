@@ -175,7 +175,9 @@ def fmt_date(iso):
 
 
 def youtube_search_link(query, days):
-    sp = _YT_SP.get(int(days or 7), "")
+    d = int(days or 7)
+    # بحث يوتيوب نفسه فيه فلاتر جاهزة بس (النهاردة / الأسبوع / الشهر / السنة)، فبناخد أقرب فلتر أكبر من الفترة
+    sp = _YT_SP.get(d) or ("EgIIAw%253D%253D" if d <= 7 else "EgIIBA%253D%253D" if d <= 31 else "EgIIBQ%253D%253D")
     return f"https://www.youtube.com/results?search_query={quote_plus(query)}" + (f"&sp={sp}" if sp else "")
 
 
@@ -257,15 +259,32 @@ def channel_videos(channel_id, channel_name="", country="", diag=None):
         return []
 
 
-def _recent(v, days):
+CAIRO = timezone(timedelta(hours=2))
+
+
+def date_range(d_from, d_to=None):
+    """9.25: من تاريخ لتاريخ (أيام القاهرة) ← (بداية، نهاية) بتوقيت عالمي، وعدد الأيام"""
+    from datetime import date as _date, time as _time
+    d_to = d_to or datetime.now(CAIRO).date()
+    if isinstance(d_from, datetime):
+        d_from = d_from.date()
+    if d_from > d_to:
+        d_from, d_to = d_to, d_from
+    since = datetime.combine(d_from, _time(0, 0), CAIRO).astimezone(timezone.utc)
+    until = datetime.combine(d_to, _time(23, 59, 59), CAIRO).astimezone(timezone.utc)
+    return since, until, (d_to - d_from).days + 1
+
+
+def _recent(v, days, since=None, until=None):
     try:
         dt = datetime.fromisoformat(str(v.get("published")).replace("Z", "+00:00"))
-        return dt >= datetime.now(timezone.utc) - timedelta(days=int(days))
     except Exception:
         return True
+    since = since or datetime.now(timezone.utc) - timedelta(days=int(days))
+    return dt >= since and (until is None or dt <= until)
 
 
-def from_channels(channels, terms, days, mode="any", api_key=None, cache=None):
+def from_channels(channels, terms, days, mode="any", api_key=None, cache=None, since=None, until=None):
     """فيديوهات القنوات المختارة اللي عن الموضوع في الفترة. cache: dict بيحفظ أرقام القنوات اللي اتعرفت"""
     cache = cache if cache is not None else {}
     found, diag, status = [], [], {}
@@ -280,20 +299,23 @@ def from_channels(channels, terms, days, mode="any", api_key=None, cache=None):
             status[ch.get("name", key)] = "❌ مش لاقي القناة — الزق لينكها الصح"
             continue
         vids = channel_videos(cid, ch.get("name", ""), ch.get("country", ""), diag)
-        hit = [v for v in vids if _recent(v, days) and matches(v["title"] + " " + v["desc"], terms, mode)]
+        hit = [v for v in vids if _recent(v, days, since, until) and matches(v["title"] + " " + v["desc"], terms, mode)]
         status[ch.get("name", key)] = f"✅ {len(hit)} فيديو عن الموضوع (من آخر {len(vids)})"
         found += hit
     return found, status, diag
 
 
-def api_search(query, api_key, days, max_results=25, region="EG", lang="ar", diag=None):
-    """بحث عام في كل يوتيوب بمفتاح يوتيوب (100 وحدة من الـ10,000 اليومية المجانية)"""
+def api_search(query, api_key, days, max_results=25, region="EG", lang="ar", diag=None, since=None, until=None):
+    """بحث عام في كل يوتيوب بمفتاح يوتيوب (100 وحدة من الـ10,000 اليومية المجانية). since/until: فترة بالظبط"""
     diag = diag if diag is not None else []
-    after = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    after = (since or (datetime.now(timezone.utc) - timedelta(days=int(days)))).astimezone(timezone.utc).strftime(fmt)
+    params = {"part": "snippet", "q": query, "type": "video", "order": "relevance", "maxResults": int(max_results),
+              "publishedAfter": after, "regionCode": region, "relevanceLanguage": lang, "key": api_key}
+    if until is not None:
+        params["publishedBefore"] = until.astimezone(timezone.utc).strftime(fmt)
     try:
-        r = requests.get(API + "search", params={
-            "part": "snippet", "q": query, "type": "video", "order": "relevance", "maxResults": int(max_results),
-            "publishedAfter": after, "regionCode": region, "relevanceLanguage": lang, "key": api_key}, timeout=TIMEOUT)
+        r = requests.get(API + "search", params=params, timeout=TIMEOUT)
         if _is_quota(r):
             raise QuotaExceeded()
         js = r.json()
