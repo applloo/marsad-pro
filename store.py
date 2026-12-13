@@ -60,6 +60,39 @@ def save(token, gist_id, data):
 
 
 
+def list_versions(token, gist_id, limit=30):
+    """9.23: النسخ القديمة اللي GitHub محتفظ بيها للتخزين (كل حفظة = نسخة). الأحدث الأول"""
+    r = requests.get(API + gist_id + "/commits", headers=_headers(token), params={"per_page": int(limit)}, timeout=20)
+    r.raise_for_status()
+    return [{"version": c.get("version"), "at": c.get("committed_at", "")} for c in r.json() if c.get("version")]
+
+
+def load_version(token, gist_id, version):
+    """محتوى التخزين زي ما كان في نسخة قديمة معينة"""
+    r = requests.get(API + gist_id + "/" + str(version), headers=_headers(token), timeout=25)
+    r.raise_for_status()
+    f = (r.json().get("files") or {}).get(FILE)
+    if not f:
+        return empty()
+    content = f.get("content") or ""
+    if f.get("truncated") and f.get("raw_url"):
+        content = requests.get(f["raw_url"], headers=_headers(token), timeout=30).text
+    try:
+        return normalize(json.loads(content or "{}"))
+    except ValueError:
+        return empty()
+
+
+def upsert_record(token, gist_id, key, record):
+    """يحفظ سجل واحد (زي ورشة) فوق أحدث نسخة على GitHub، من غير ما يلمس أي حاجة تانية.
+    بيتستعمل لما الحفظ العادي يقف بسبب تعارض مع تاب تاني مفتوح."""
+    fresh = load(token, gist_id)
+    lst = [x for x in fresh.get(key) or [] if x.get("id") != record.get("id")]
+    fresh[key] = [record] + lst
+    save(token, gist_id, fresh)
+    return fresh
+
+
 def three_way_merge(base, local, remote, path="store"):
     """Merge local edits over the latest remote snapshot; report overlapping edits.
 

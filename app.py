@@ -229,7 +229,7 @@ def thumb_html(a):
     return (f"<img class='thumb' src='{html.escape(img, quote=True)}' loading='lazy' referrerpolicy='no-referrer' "
             "onerror=\"this.style.display='none'\" alt=''>")
 
-APP_VERSION = "9.21"  # بيزيد مع كل نسخة جديدة
+APP_VERSION = "9.24"  # بيزيد مع كل نسخة جديدة
 st.set_page_config(page_title="Marsad | مركز الرصد والتحليل", page_icon="🔷", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown(
@@ -925,6 +925,15 @@ def reader_page():
 
     if st.button("🧠 اعمل برومبت للمقال ده لوحده", key="rd_prompt_btn", type="primary", use_container_width=True):
         st.session_state["rd_prompt_open"] = url
+    # 9.22: ما وراء الخبر — اللي مكتوب ← التوقيت ← اللي ما اتقالش ← مين المستفيد
+    if st.button("🧅 اقرا ما وراء الخبر (الطبقات الأربعة)", key="rd_layers_btn", use_container_width=True):
+        st.session_state["rd_layers_open"] = url
+    if st.session_state.get("rd_layers_open") == url:
+        _ly_focus = st.text_input("❓ سؤالك بالتحديد (اختياري)", key="rd_layers_q", placeholder="مثلاً: ليه طلع الخبر ده دلوقتي؟")
+        _ly_mat = (f"الخبر: {title_ar or title}\nالعنوان الأصلي: {title}\nالمصدر: {src_plain(core._host(url))} · {core._host(url)}\n"
+                   f"التاريخ: {art.get('date') or seen or 'غير معروف'}\nالرابط: {url}\n\nنص الخبر (مترجم):\n{str(body_ar or art.get('text') or '')[:7000]}")
+        st.caption("انسخه من علامة النسخ فوق على الشمال في المربع، والصقه في جيميناي أو أي ذكاء اصطناعي عنده بحث على النت.")
+        st.code(pw(youtube_workshop_mod.build_layers_prompt(title_ar or title, _ly_mat, "", _ly_focus)), language=None)
     copy_block(url, title, title_ar, art, body_ar, expanded=st.session_state.get("rd_prompt_open") == url)
 
     with st.expander("🎧 استمع للمقال بصوت مسموع", expanded=False):
@@ -2631,8 +2640,8 @@ def render_global_results_dock():
     """درج النتايج المحفوظة. 9.15: قبل كده كان بيعرض أحدث نتايج من أي تاب في كل الأقسام، فكان بيبان في «الشأن المصري»
     مقالات الشرق الأوسط عن الصين (جاية من تاب الكتّاب العرب). دلوقتي بيقول بوضوح النتايج دي من أنهي تاب، ومش بيظهر جوه
     أقسام البحث اللي ليها نتايجها الخاصة."""
-    if NAV_MAIN == "search" or NAV_SUB in ("wr", "in"):
-        return  # الأقسام دي بتعرض نتايجها هي تحت (محفوظة لحد ما تبحث تاني)، فالدرج هنا كان بيلخبط
+    if NAV_MAIN != "home":
+        return  # 9.24: الدرج في الرئيسية بس — كان بيظهر تحت ورشة يوتيوب وفي أقسام مالهاش علاقة بيه ويلخبط
     sets = [(k[4:], v) for k, v in st.session_state.items()
             if k.startswith("res_") and isinstance(v, dict) and isinstance(v.get("items"), list) and v.get("items")]
     if not sets:
@@ -7279,6 +7288,23 @@ def _yt_key_quota(kid):
     persist()
 
 
+def _yt_save_ws(ws):
+    """9.23: حفظ الورشة. لو الحفظ العام وقف (تعارض مع تاب تاني مفتوح أو مشكلة نت) بنحفظ الورشة دي لوحدها فوق أحدث نسخة.
+    بيرجع (اتحفظ؟، ملاحظة)"""
+    if not PERSIST:
+        return None, "التخزين الدائم مش شغال"
+    if persist():
+        return True, ""
+    why = st.session_state.get("store_err") or "الحفظ العام ماتمّش"
+    try:
+        fresh = store.upsert_record(GH_TOKEN, GH_GIST, "yt_workshops", copy.deepcopy(ws))
+        S()["yt_workshops"] = [ws if x.get("id") == ws.get("id") else x for x in fresh.get("yt_workshops", [])]
+        st.session_state.setdefault("store_base", store.empty())["yt_workshops"] = copy.deepcopy(fresh.get("yt_workshops", []))
+        return True, f"اتحفظت الورشة لوحدها لأن الحفظ العام وقف: {why[:160]}"
+    except Exception as e:
+        return False, f"{why[:160]} — وحفظ الورشة لوحدها كمان فشل ({type(e).__name__})"
+
+
 if _on("library", "yt"):
     with tab_library:
         _yks = _yt_keys_state()
@@ -7289,7 +7315,10 @@ if _on("library", "yt"):
                                             "delete_key": _yt_key_delete, "move_key": _yt_key_move, "rename_key": _yt_key_rename,
                                             "note_key": _yt_key_note, "on_quota": _yt_key_quota,
                                             "can_save_key": bool(PERSIST and _yt_key_server_secret()),
-                                            "search_sources": _yt_search_sources, "to_dossiers": _yt_to_dossiers})
+                                            "search_sources": _yt_search_sources, "to_dossiers": _yt_to_dossiers,
+                                            "save_ws": _yt_save_ws,
+                                            "list_versions": (lambda: store.list_versions(GH_TOKEN, GH_GIST, 30)) if PERSIST else None,
+                                            "load_version": lambda v: store.load_version(GH_TOKEN, GH_GIST, v)})
 
 if _on("guide"):
     with tab_guide:

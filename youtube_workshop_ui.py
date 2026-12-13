@@ -14,12 +14,24 @@ def _k(*parts):
 
 
 def _save(st, ctx, ws, msg="✅ اتحفظ"):
+    """9.23: نتيجة الحفظ بتتسجل وبتفضل ظاهرة (قبل كده التحذير كان بيختفي فوراً مع تحديث الصفحة)"""
     ws["updated_at"] = yw.now_iso()
-    ok = ctx["persist"]() if ctx.get("persist_on") else None
-    if ok is False:
-        st.warning("⚠️ اتحفظ هنا بس، والحفظ الدائم ماتمّش (شوف رسالة التخزين فوق في الصفحة).")
-    else:
+    if not ctx.get("persist_on"):
         st.toast(msg)
+        return
+    if ctx.get("save_ws"):
+        ok, note = ctx["save_ws"](ws)
+    else:
+        ok, note = ctx["persist"](), ""
+    log = st.session_state.setdefault("yt_save_log", [])
+    log.insert(0, f"{yw.fmt_date(yw.now_iso())} · {'✅' if ok else '❌'} · {ws.get('topic', '')[:30]} · {note or msg}")
+    del log[40:]
+    if ok:
+        st.session_state["yt_save_bad"] = None
+        st.toast(msg + (" (بطريقة الأمان)" if note else ""))
+    else:
+        st.session_state["yt_save_bad"] = note or "الحفظ الدائم ماتمّش"
+        st.toast("❌ الحفظ الدائم ماتمّش — شوف الرسالة الحمرا فوق")
 
 
 def _all_channels(store):
@@ -54,6 +66,15 @@ def render(st, ctx):
     if not ctx.get("persist_on"):
         st.info("ℹ️ التخزين الدائم مش شغال: الورشة هتفضل موجودة لحد ما تقفل الصفحة بس.")
 
+    bad = st.session_state.get("yt_save_bad")
+    if bad:
+        st.error("❌ **آخر حفظ ماتمّش!** الشغل لسه موجود في الصفحة المفتوحة دي بس — **ماتقفلهاش ولا تعملها تحديث**. "
+                 f"دوس «جرّب الحفظ تاني». السبب: {bad}")
+        if st.button("🔁 جرّب الحفظ تاني (كل الورش)", key="yt_retry_save", type="primary", use_container_width=True):
+            for w in list(wss):
+                _save(st, ctx, w, "✅ اتحفظ")
+            st.rerun()
+    _rescue_box(st, ctx, wss)
     _key_box(st, ctx)
     _hot_box(st, ctx, store, wss)
 
@@ -62,12 +83,15 @@ def render(st, ctx):
     ids = [None] + [w["id"] for w in wss]
     active = st.session_state.get("yt_active")
     idx = ids.index(active) if active in ids else (1 if wss else 0)
-    choice = st.selectbox("📂 الورشة", labels, index=idx)
+    choice = st.selectbox(f"📂 الورشة (عندك {len(wss)} ورشة محفوظة)" if wss else "📂 الورشة", labels, index=idx)
     new_active = ids[labels.index(choice)]
     if new_active != active:
         st.session_state["yt_active"] = new_active
 
     if new_active is None:
+        if wss:
+            st.info(f"📂 عندك {len(wss)} ورشة محفوظة. عشان تكمّل واحدة منهم اختارها من قايمة «📂 الورشة» اللي فوق. "
+                    "اللي تحت ده لعمل ورشة جديدة بس.")
         with st.container(border=True):
             st.markdown("#### 1️⃣ الموضوع")
             topic = st.text_input("📝 الموضوع اللي اتثار", key="yt_new_topic", placeholder="مثال: الحوثيين وسفن البحر الأحمر")
@@ -106,8 +130,76 @@ def render(st, ctx):
     _step_summaries(st, ctx, ws, vids, pw)
     _step_map(st, ctx, ws, pw)
     _step_verify(st, ctx, ws, pw)
+    _step_layers(st, ctx, ws, pw)
     _step_script(st, ctx, ws, pw)
     _tools(st, ctx, wss, ws)
+
+
+def _wscore(w):
+    n = sum(1 for x in (w.get("summaries") or {}).values() if str(x).strip())
+    return (n, bool((w.get("map_text") or "").strip()), bool((w.get("verify_text") or "").strip()),
+            bool((w.get("layers_text") or "").strip()), bool((w.get("script_text") or "").strip()), str(w.get("updated_at") or ""))
+
+
+def _rescue_box(st, ctx, wss):
+    """🛟 GitHub محتفظ بكل حفظة قديمة للتخزين. بندوّر فيها على كل ورشة ونجيب أكتر نسخة كان فيها شغل"""
+    if not ctx.get("list_versions"):
+        return
+    with st.expander("🛟 ورشة اختفت أو شغل ضاع؟ رجّعه من النسخ المحفوظة القديمة"):
+        st.caption("كل مرة المرصد بيحفظ، بيتعمل نسخة. هنا بدوّر في آخر 30 نسخة على كل ورشة، وأجيبلك أكتر نسخة كان فيها ردود جيميناي.")
+        if st.button("🔎 دوّر في النسخ القديمة", key="yt_rescue_go", use_container_width=True):
+            from concurrent.futures import ThreadPoolExecutor
+            found, errs = {}, []
+            with st.spinner("بدوّر في النسخ القديمة… (ممكن ياخد دقيقة)"):
+                try:
+                    versions = ctx["list_versions"]()
+                except Exception as e:
+                    versions = []
+                    errs.append(f"مقدرتش أجيب قايمة النسخ ({type(e).__name__})")
+
+                def one(v):
+                    try:
+                        return v, ctx["load_version"](v["version"])
+                    except Exception as e:
+                        errs.append(f"نسخة {v.get('at', '')[:16]}: {type(e).__name__}")
+                        return v, {}
+
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    for v, data in ex.map(one, versions):
+                        for w in data.get("yt_workshops") or []:
+                            if not w.get("id"):
+                                continue
+                            cur = found.get(w["id"])
+                            if cur is None or _wscore(w) > _wscore(cur[0]):
+                                found[w["id"]] = (w, v.get("at", ""))
+            st.session_state["yt_rescue"] = {"items": sorted(found.values(), key=lambda t: _wscore(t[0])[-1], reverse=True),
+                                             "n": len(versions), "errs": errs}
+        res = st.session_state.get("yt_rescue")
+        if not res:
+            return
+        st.caption(f"اتدوّر في {res['n']} نسخة.")
+        if not res["items"]:
+            st.warning("ملقيتش أي ورشة في النسخ القديمة — يعني الشغل ده مااتحفظش على GitHub خالص. "
+                       "ردود جيميناي لسه موجودة في محادثة جيميناي نفسها: افتحها وانسخ كل رد والزقه تاني في دفعته.")
+        for i, (w, at) in enumerate(res["items"]):
+            sc = _wscore(w)
+            here = next((x for x in wss if x.get("id") == w["id"]), None)
+            with st.container(border=True):
+                st.markdown(f"**🎬 {html.escape(w.get('topic') or 'بدون اسم')}** — {len(w.get('videos') or [])} فيديو · "
+                            f"{sc[0]} دفعة ملخّصة · خريطة {'✅' if sc[1] else '—'} · تحقق {'✅' if sc[2] else '—'} · "
+                            f"طبقات {'✅' if sc[3] else '—'} · سكريبت {'✅' if sc[4] else '—'}  \nآخر حفظ للنسخة دي: {yw.fmt_date(at)}")
+                if here is not None and _wscore(here)[:5] >= sc[:5]:
+                    st.caption("✅ موجودة عندك دلوقتي بنفس الشغل أو أكتر — مش محتاجة ترجيع. اختارها من قايمة «📂 الورشة».")
+                    continue
+                if st.button("🛟 رجّع الورشة دي", key=f"yt_rescue_{i}", type="primary", use_container_width=True):
+                    wss[:] = [w] + [x for x in wss if x.get("id") != w["id"]]
+                    st.session_state["yt_active"] = w["id"]
+                    _save(st, ctx, w, "🛟 الورشة رجعت واتحفظت")
+                    st.session_state.pop("yt_rescue", None)
+                    st.rerun()
+        if res.get("errs"):
+            with st.expander("🔍 تشخيص"):
+                st.code("\n".join(res["errs"][:30]), language=None)
 
 
 def _key_status(k):
@@ -439,6 +531,25 @@ def _step_verify(st, ctx, ws, pw):
         _paste_box(st, ctx, ws, "verify_text", "📥 رد جيميناي (نتيجة التحقق)", _k(wid, "ver"), height=240)
 
 
+def _step_layers(st, ctx, ws, pw):
+    """🧅 ما وراء الخبر: اللي مكتوب ← التوقيت ← اللي ما اتقالش ← مين المستفيد"""
+    wid = ws["id"]
+    if not (ws.get("map_text") or "").strip() and not any(str(v).strip() for v in (ws.get("summaries") or {}).values()):
+        return
+    with st.container(border=True):
+        st.markdown("#### 🧅 ما وراء الخبر (الطبقات الأربعة)")
+        st.caption("مفيش خبر بيطلع سالك: اللي مكتوب ← التوقيت (طلع إمتى وليه دلوقتي) ← اللي ما اتقالش ← مين المستفيد "
+                   "← إيه اللي ممكن يحصل بعده، + زاوية كل قناة. وكل استنتاج بدليله عشان التحليل يبقى قوي.")
+        stmt = st.text_area("📜 البيان أو الخبر الرسمي اللي عايز تفصّصه (اختياري — الزقه هنا)", height=110, key=_k(wid, "ly_st"),
+                            placeholder="مثلاً: بيان وزارة البترول عن تحريك الأسعار…")
+        focus = st.text_input("❓ سؤالك بالتحديد (اختياري)", key=_k(wid, "ly_q"),
+                              placeholder="مثلاً: ليه البيان طلع في أسبوع مراجعة صندوق النقد؟")
+        with st.expander("📋 برومبت الطبقات الأربعة", expanded=not (ws.get("layers_text") or "").strip()):
+            st.code(pw(yw.build_ws_layers_prompt(ws, stmt, focus)), language=None)
+            _copy_hint(st)
+        _paste_box(st, ctx, ws, "layers_text", "📥 رد جيميناي (ما وراء الخبر)", _k(wid, "ly"), height=260)
+
+
 def _step_script(st, ctx, ws, pw):
     wid = ws["id"]
     if not (ws.get("map_text") or "").strip():
@@ -477,6 +588,9 @@ def _tools(st, ctx, wss, ws):
             st.success(msg)
         if ws.get("sent_to"):
             st.caption(f"آخر مرة اتبعتت: {ws['sent_to']['scope']} · {yw.fmt_date(ws['sent_to']['at'])}")
+        if st.session_state.get("yt_save_log"):
+            with st.expander("🧾 سجل الحفظ (ابعته لـ Claude لو حاجة اختفت)"):
+                st.code("\n".join(st.session_state["yt_save_log"]), language=None)
         if ws.get("diag"):
             with st.expander("🔍 تشخيص الجمع (ابعته لـ Claude لو حاجة مش شغالة)"):
                 st.code("\n".join(ws["diag"]), language=None)
