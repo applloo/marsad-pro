@@ -54,6 +54,7 @@ def render(st, ctx):
     if not ctx.get("persist_on"):
         st.info("ℹ️ التخزين الدائم مش شغال: الورشة هتفضل موجودة لحد ما تقفل الصفحة بس.")
 
+    _key_box(st, ctx)
     _hot_box(st, ctx, store, wss)
 
     # ───── اختيار الورشة ─────
@@ -107,6 +108,92 @@ def render(st, ctx):
     _step_verify(st, ctx, ws, pw)
     _step_script(st, ctx, ws, pw)
     _tools(st, ctx, wss, ws)
+
+
+def _key_status(k):
+    if k["source"] == "broken":
+        return "⚠️ مش عارف أفكّه — امسحه وحطه تاني"
+    if k.get("out_today"):
+        return "⏳ حصة النهاردة خلصت (بترجع حوالي 10 الصبح)"
+    m = k.get("last_msg") or ""
+    if m.startswith("❌"):
+        return m[:90]
+    return "✅ جاهز" + (" (اتجرب)" if m.startswith("✅") else "")
+
+
+def _key_box(st, ctx):
+    """🔑 مفاتيح يوتيوب: كذا مفتاح (كل حساب بمفتاحه)، متشفّرين، والتطبيق بيقلب على اللي بعده لما حصة واحد تخلص"""
+    keys = ctx.get("keys") or []
+    ready = [k for k in keys if k.get("key") and not k.get("out_today")]
+    title = (f"🔑 مفاتيح يوتيوب: {len(keys)} مفتاح · {len(ready)} جاهز" if keys
+             else "🔑 مفاتيح يوتيوب: لسه ماتحطش ولا مفتاح (للبحث العام في كل يوتيوب)")
+    with st.expander(title, expanded=any(k["source"] == "broken" for k in keys)):
+        st.caption("حط مفتاح لكل حساب جوجل عندك. المرصد بيستعمل اللي فوق الأول، ولما حصته المجانية بتاعة النهاردة تخلص "
+                   "بيقلب على اللي بعده لوحده. كل المفاتيح متحفوظة متشفّرة، ومابتبانش تاني كاملة.")
+        for n, k in enumerate(keys):
+            with st.container(border=True):
+                st.markdown(f"**{n + 1}) {html.escape(k['name'])}** · `{k.get('masked') or '—'}`  \n{html.escape(_key_status(k))}")
+                if k["source"] == "secrets":
+                    st.caption("ده متحط في Secrets بتاعة Streamlit، فبيتغير أو يتمسح من هناك بس.")
+                c = st.columns(4)
+                if c[0].button("🧪 جرّب", key=f"ytk_t_{k['id']}", use_container_width=True, disabled=not k.get("key")):
+                    with st.spinner("بجرّب…"):
+                        ok, msg = ctx["test_key"](k["key"])
+                    ctx["note_key"](k["id"], ok, msg)
+                    st.session_state["yt_key_msg"] = (ok, f"«{k['name']}»: {msg}")
+                    st.rerun()
+                if k["source"] == "secrets":
+                    continue
+                if c[1].button("⬆️ لفوق", key=f"ytk_u_{k['id']}", use_container_width=True, disabled=n == 0 or keys[n - 1]["source"] == "secrets"):
+                    ctx["move_key"](k["id"], -1)
+                    st.rerun()
+                if c[2].button("⬇️ لتحت", key=f"ytk_d_{k['id']}", use_container_width=True, disabled=n == len(keys) - 1):
+                    ctx["move_key"](k["id"], 1)
+                    st.rerun()
+                if c[3].checkbox("🗑️ امسح", key=f"ytk_x_{k['id']}"):
+                    st.warning(f"هتمسح مفتاح «{k['name']}» نهائي؟")
+                    if st.button("🗑️ أيوه امسحه", key=f"ytk_xx_{k['id']}"):
+                        ctx["delete_key"](k["id"])
+                        st.rerun()
+                new_name = st.text_input("الاسم", value=k["name"], key=f"ytk_n_{k['id']}", label_visibility="collapsed")
+                if new_name.strip() and new_name.strip() != k["name"]:
+                    if st.button("💾 احفظ الاسم", key=f"ytk_ns_{k['id']}"):
+                        ctx["rename_key"](k["id"], new_name)
+                        st.rerun()
+        if st.session_state.get("yt_key_msg"):
+            ok, msg = st.session_state.pop("yt_key_msg")
+            (st.success if ok else (st.warning if "⚠️" in msg else st.error))(msg)
+
+        if not ctx.get("can_save_key"):
+            st.info("ℹ️ حفظ المفاتيح محتاج التخزين الدائم وكلمة سر السيرفر (ADMIN_KEY أو GITHUB_TOKEN في Secrets).")
+            return
+        st.markdown("**➕ ضيف مفتاح جديد**")
+        nm = st.text_input("اسم الحساب (عشان تفتكره)", key="yt_key_name", placeholder="مثلاً: حساب الشغل، حساب ياسين…")
+        new_key = st.text_input("الزق المفتاح هنا", type="password", key="yt_key_input", placeholder="AIzaSy…")
+        if st.button("🧪 جرّب المفتاح واحفظه متشفّر", key="yt_key_save", type="primary", use_container_width=True):
+            kk = (new_key or "").strip().strip('"').strip("'")
+            if not kk:
+                st.warning("الزق المفتاح الأول.")
+            else:
+                with st.spinner("بجرّب المفتاح مع يوتيوب…"):
+                    ok, msg = ctx["test_key"](kk)
+                if ok or msg.startswith("⚠️"):
+                    saved = ctx["add_key"](nm.strip(), kk)
+                    for w in ("yt_key_input", "yt_key_name"):
+                        st.session_state.pop(w, None)
+                    st.session_state["yt_key_msg"] = (True, f"{msg} {saved}")
+                    st.rerun()
+                else:
+                    st.error(msg + " — ماحفظتوش.")
+        with st.expander("📘 أعمل المفتاح إزاي؟ (مرة واحدة لكل حساب، ببلاش)"):
+            st.markdown(
+                "1. افتح **console.cloud.google.com** بحساب جوجل اللي عايز تعمل منه المفتاح.\n"
+                "2. فوق اختار مشروع (أو اعمل واحد جديد).\n"
+                "3. في البحث اللي فوق اكتب **YouTube Data API v3** وادخلها ودوس **Enable**.\n"
+                "4. من القايمة: **APIs & Services** ← **Credentials** ← **Create credentials** ← **API key**.\n"
+                "5. انسخ المفتاح (بيبدأ بـ AIza) والزقه هنا فوق، واكتب اسم الحساب، ودوس «جرّب واحفظ».\n\n"
+                "كل مفتاح ببلاش وبيسمح بحوالي 100 بحث في اليوم. يعني 3 حسابات = حوالي 300 بحث. "
+                "ومالوش علاقة باشتراك يوتيوب بريميوم.")
 
 
 def _hot_box(st, ctx, store, wss):
@@ -189,9 +276,9 @@ def _step_collect(st, ctx, store, ws):
                             st.rerun()
         if not how.startswith("📺 قنوات"):
             if api_key:
-                st.caption("🌐 البحث العام شغال بمفتاح يوتيوب (مجاني: حوالي 100 بحث في اليوم).")
+                st.caption(f"🌐 البحث العام شغال: {len(ctx.get('api_keys') or [])} مفتاح جاهز (كل مفتاح حوالي 100 بحث في اليوم).")
             else:
-                st.info("🌐 البحث العام في كل يوتيوب محتاج «مفتاح يوتيوب» مجاني يتحط مرة واحدة في إعدادات المرصد. "
+                st.info("🌐 البحث العام في كل يوتيوب محتاج «مفتاح يوتيوب» مجاني (أو كل المفاتيح خلصت حصة النهاردة). حطه من «🔑 مفاتيح يوتيوب» فوق. "
                         "لحد ما يتحط: افتح البحث الجاهز ده في يوتيوب، وانسخ لينكات الفيديوهات اللي عاجباك والزقها تحت.")
                 st.link_button("🔎 افتح البحث في يوتيوب", yw.youtube_search_link(ws.get("topic") or " ".join(terms), days),
                                use_container_width=True)
@@ -205,11 +292,21 @@ def _step_collect(st, ctx, store, ws):
                     v1, status, d1 = yw.from_channels(chosen, terms, days, mode, api_key, store.setdefault("yt_channel_ids", {}))
                     new += v1
                     diag += d1
-                if not how.startswith("📺 قنوات") and api_key:
-                    v2 = yw.api_search(ws.get("topic") or " ".join(terms), api_key, days, diag=diag)
-                    new += v2  # بحث يوتيوب نفسه بيرتّب حسب الأقرب للموضوع
-                if api_key and new:
-                    yw.api_details(new, api_key, diag)
+                keys = list(ctx.get("api_keys") or [])
+
+                def _out(kid):  # المفتاح اللي خلص مايتجربش تاني في نفس الدوسة
+                    keys[:] = [x for x in keys if x[0] != kid]
+                    if ctx.get("on_quota"):
+                        ctx["on_quota"](kid)
+
+                if not how.startswith("📺 قنوات") and keys:
+                    q = ws.get("topic") or " ".join(terms)
+                    v2, used = yw.with_keys(list(keys), lambda k: yw.api_search(q, k, days, diag=diag), _out, diag)
+                    new += v2 or []  # بحث يوتيوب نفسه بيرتّب حسب الأقرب للموضوع
+                    if used:
+                        diag.insert(0, f"🔑 البحث العام اشتغل بمفتاح «{used}»")
+                if keys and new:
+                    yw.with_keys(list(keys), lambda k: yw.api_details(new, k, diag), _out, diag)
                 if pasted.strip():
                     new += yw.from_links(pasted, api_key, diag)
             old = {v["id"]: v for v in ws.get("videos") or []}

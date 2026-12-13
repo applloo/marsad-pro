@@ -18,6 +18,7 @@ import core
 import article_reader as article_reader_mod
 import article_script_prompts as article_script_prompts_mod
 import dossiers as dossiers_mod
+import secret_box as secret_box_mod
 import youtube_workshop as youtube_workshop_mod
 import youtube_workshop_ui as youtube_workshop_ui_mod
 import dictionary as dict_mod
@@ -228,7 +229,7 @@ def thumb_html(a):
     return (f"<img class='thumb' src='{html.escape(img, quote=True)}' loading='lazy' referrerpolicy='no-referrer' "
             "onerror=\"this.style.display='none'\" alt=''>")
 
-APP_VERSION = "9.19"  # بيزيد مع كل نسخة جديدة
+APP_VERSION = "9.21"  # بيزيد مع كل نسخة جديدة
 st.set_page_config(page_title="Marsad | مركز الرصد والتحليل", page_icon="🔷", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown(
@@ -7187,11 +7188,108 @@ def _yt_to_dossiers(ws, P, make_file):
     return msg + ". افتح «الملفات والخيوط» ودوس «اربط» عشان يدخلوا في التحليل."
 
 
+def _yt_key_server_secret():
+    return ADMIN_KEY or GH_TOKEN
+
+
+def _yt_quota_day():
+    """حصة يوتيوب المجانية بتتجدد نص الليل بتوقيت كاليفورنيا (حوالي 10 الصبح بتوقيت القاهرة)"""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+
+
+def _yt_keys_raw():
+    """9.21: مفاتيح يوتيوب كتير (كل حساب بمفتاحه) — متشفّرة. بينقل المفتاح الواحد بتاع 9.20 لو موجود"""
+    ai = S().setdefault("ai_settings", {})
+    keys = ai.setdefault("yt_keys", [])
+    if ai.get("yt_key_enc"):
+        keys.insert(0, {"id": "ytk_" + uuid.uuid4().hex[:8], "name": "المفتاح الأول", "enc": ai.pop("yt_key_enc"),
+                        "added": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    return keys
+
+
+def _yt_keys_state():
+    ai = S().setdefault("ai_settings", {})
+    out_map, today, sec = ai.get("yt_key_out") or {}, _yt_quota_day(), _secret("YOUTUBE_API_KEY")
+    out = []
+    if sec:
+        out.append({"id": "secrets", "name": "مفتاح إعدادات السيرفر (Secrets)", "key": sec, "masked": secret_box_mod.mask(sec),
+                    "source": "secrets", "out_today": out_map.get("secrets") == today, "last_msg": ai.get("yt_secrets_msg", "")})
+    for r in _yt_keys_raw():
+        k = secret_box_mod.unlock(r.get("enc"), _yt_key_server_secret())
+        out.append({"id": r["id"], "name": r.get("name") or "مفتاح", "key": k, "masked": secret_box_mod.mask(k) if k else "",
+                    "source": "saved" if k else "broken", "out_today": out_map.get(r["id"]) == today,
+                    "last_msg": r.get("last_msg", ""), "last_at": r.get("last_at", "")})
+    return out
+
+
+def _yt_key_add(name, key):
+    keys = _yt_keys_raw()
+    for r in keys:  # نفس المفتاح متحط قبل كده؟ نغير اسمه بس
+        if secret_box_mod.unlock(r.get("enc"), _yt_key_server_secret()) == key:
+            r["name"] = name or r.get("name")
+            persist()
+            return "المفتاح ده كان متحفوظ قبل كده، غيّرت اسمه بس."
+    keys.append({"id": "ytk_" + uuid.uuid4().hex[:8], "name": name or f"حساب {len(keys) + 1}",
+                 "enc": secret_box_mod.lock(key, _yt_key_server_secret()), "added": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    persist()
+    return "اتحفظ متشفّر 🔐"
+
+
+def _yt_key_delete(kid):
+    S().setdefault("ai_settings", {})["yt_keys"] = [r for r in _yt_keys_raw() if r["id"] != kid]
+    (S()["ai_settings"].get("yt_key_out") or {}).pop(kid, None)
+    persist()
+
+
+def _yt_key_move(kid, delta):
+    keys = _yt_keys_raw()
+    i = next((n for n, r in enumerate(keys) if r["id"] == kid), None)
+    j = None if i is None else i + delta
+    if i is not None and 0 <= j < len(keys):
+        keys[i], keys[j] = keys[j], keys[i]
+        persist()
+
+
+def _yt_key_rename(kid, name):
+    for r in _yt_keys_raw():
+        if r["id"] == kid and name.strip():
+            r["name"] = name.strip()
+            persist()
+
+
+def _yt_key_note(kid, ok, msg):
+    """نتيجة آخر تجربة للمفتاح. ولو شغال بنشيل علامة «خلص النهاردة»"""
+    ai = S().setdefault("ai_settings", {})
+    now_ = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if kid == "secrets":
+        ai["yt_secrets_msg"] = msg
+    for r in _yt_keys_raw():
+        if r["id"] == kid:
+            r["last_msg"], r["last_at"] = msg, now_
+    if ok:
+        (ai.get("yt_key_out") or {}).pop(kid, None)
+    elif msg.startswith("⚠️"):
+        ai.setdefault("yt_key_out", {})[kid] = _yt_quota_day()
+    persist()
+
+
+def _yt_key_quota(kid):
+    S().setdefault("ai_settings", {}).setdefault("yt_key_out", {})[kid] = _yt_quota_day()
+    persist()
+
+
 if _on("library", "yt"):
     with tab_library:
+        _yks = _yt_keys_state()
+        _usable = [(k["id"], k["key"], k["name"]) for k in _yks if k.get("key") and not k.get("out_today")]
         youtube_workshop_ui_mod.render(st, {"S": S, "persist": persist, "persist_on": PERSIST, "pw": pw,
-                                            "api_key": _secret("YOUTUBE_API_KEY"), "search_sources": _yt_search_sources,
-                                            "to_dossiers": _yt_to_dossiers})
+                                            "keys": _yks, "api_keys": _usable, "api_key": _usable[0][1] if _usable else None,
+                                            "test_key": youtube_workshop_mod.test_api_key, "add_key": _yt_key_add,
+                                            "delete_key": _yt_key_delete, "move_key": _yt_key_move, "rename_key": _yt_key_rename,
+                                            "note_key": _yt_key_note, "on_quota": _yt_key_quota,
+                                            "can_save_key": bool(PERSIST and _yt_key_server_secret()),
+                                            "search_sources": _yt_search_sources, "to_dossiers": _yt_to_dossiers})
 
 if _on("guide"):
     with tab_guide:

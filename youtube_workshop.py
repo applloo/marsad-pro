@@ -54,6 +54,35 @@ SCRIPT_STYLES = {
 }
 
 
+class QuotaExceeded(Exception):
+    """حصة المفتاح المجانية بتاعة النهاردة خلصت — نقلب على المفتاح اللي بعده"""
+
+
+def _is_quota(resp):
+    try:
+        err = resp.json().get("error") or {}
+        reasons = {e.get("reason") for e in err.get("errors") or []}
+        return resp.status_code == 403 and bool(reasons & {"quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded"})
+    except Exception:
+        return False
+
+
+def with_keys(keys, fn, on_quota=None, diag=None):
+    """بيجرب fn(key) بالمفاتيح بالترتيب. لو حصة مفتاح خلصت بيقلب على اللي بعده لوحده.
+    keys: [(id, key, name)] — بيرجع (النتيجة، اسم المفتاح اللي اشتغل) أو (None, None) لو كلهم خلصوا"""
+    diag = diag if diag is not None else []
+    for kid, key, name in keys or []:
+        try:
+            return fn(key), name
+        except QuotaExceeded:
+            diag.append(f"🔑 حصة مفتاح «{name}» خلصت النهاردة، قلبت على اللي بعده")
+            if on_quota:
+                on_quota(kid)
+    if keys:
+        diag.append("🔑 كل المفاتيح خلصت حصة النهاردة. هترجع بكرة (الساعة 10 الصبح بتوقيت القاهرة تقريباً).")
+    return None, None
+
+
 # ───────── أدوات صغيرة ─────────
 
 def now_iso():
@@ -263,11 +292,15 @@ def api_search(query, api_key, days, max_results=25, region="EG", lang="ar", dia
         r = requests.get(API + "search", params={
             "part": "snippet", "q": query, "type": "video", "order": "relevance", "maxResults": int(max_results),
             "publishedAfter": after, "regionCode": region, "relevanceLanguage": lang, "key": api_key}, timeout=TIMEOUT)
+        if _is_quota(r):
+            raise QuotaExceeded()
         js = r.json()
         if r.status_code != 200:
             msg = ((js.get("error") or {}).get("message") or "")[:160]
             diag.append(f"بحث يوتيوب العام رجع {r.status_code}: {msg}")
             return []
+    except QuotaExceeded:
+        raise
     except Exception as e:
         diag.append(f"بحث يوتيوب العام تعذّر ({type(e).__name__})")
         return []
@@ -291,6 +324,8 @@ def api_details(videos, api_key, diag=None):
         try:
             r = requests.get(API + "videos", params={"part": "snippet,contentDetails,statistics", "id": ",".join(ids[i:i + 50]),
                                                      "key": api_key}, timeout=TIMEOUT)
+            if _is_quota(r):
+                raise QuotaExceeded()
             for it in r.json().get("items") or []:
                 v = by.get(it.get("id"))
                 if not v:
@@ -303,6 +338,8 @@ def api_details(videos, api_key, diag=None):
                         v[k_dst] = sn[k_src]
                 if not v.get("desc"):
                     v["desc"] = (sn.get("description") or "")[:600]
+        except QuotaExceeded:
+            raise
         except Exception as e:
             diag.append(f"تفاصيل الفيديوهات تعذّرت ({type(e).__name__})")
     return videos
@@ -332,7 +369,11 @@ def from_links(text, api_key=None, diag=None):
             v.update(oembed(vid, diag))
         out.append(v)
     if api_key and out:
-        api_details(out, api_key, diag)
+        try:
+            api_details(out, api_key, diag)
+        except QuotaExceeded:
+            for v in out:
+                v.update(oembed(v["id"], diag))
     return out
 
 
@@ -632,3 +673,31 @@ def to_posts(ws, scope="pol"):
                     "url": v.get("url", ""), "country": v.get("country", ""), "scope": scope,
                     "yt_ws": ws.get("id"), "yt_vid": v.get("id")})
     return out
+
+
+def test_api_key(api_key):
+    """بيجرب مفتاح يوتيوب بطلب صغير (وحدة واحدة من الـ10,000 اليومية). بيرجع (شغال؟، رسالة بالعامية)"""
+    key = str(api_key or "").strip()
+    if not key:
+        return False, "مفيش مفتاح."
+    try:
+        r = requests.get(API + "channels", params={"part": "id", "forHandle": "@youm7", "key": key}, timeout=TIMEOUT)
+    except Exception as e:
+        return False, f"مقدرتش أوصل ليوتيوب ({type(e).__name__}). جرّب تاني كمان شوية."
+    if r.status_code == 200:
+        return True, "✅ المفتاح شغال، والبحث العام في كل يوتيوب بقى متاح."
+    try:
+        err = (r.json().get("error") or {})
+        reason = ((err.get("errors") or [{}])[0].get("reason") or "")
+        msg = err.get("message") or ""
+    except Exception:
+        reason, msg = "", ""
+    if reason in ("keyInvalid", "badRequest") or "API key not valid" in msg:
+        return False, "❌ المفتاح ده غلط. اتأكد إنك نسخته كله من غير مسافات."
+    if reason in ("accessNotConfigured", "SERVICE_DISABLED") or "has not been used" in msg or "disabled" in msg:
+        return False, "❌ المفتاح سليم، بس «YouTube Data API v3» مش متفعّلة في مشروع جوجل بتاعه. فعّلها واستنى دقيقتين."
+    if reason in ("quotaExceeded", "dailyLimitExceeded"):
+        return False, "⚠️ المفتاح سليم، بس خلّص حصة النهاردة المجانية. هيرجع يشتغل بكرة."
+    if r.status_code == 403:
+        return False, f"❌ يوتيوب رفض المفتاح ({reason or msg[:80] or 403}). لو حاطط عليه قيود (مواقع/تطبيقات معينة) شيلها."
+    return False, f"❌ يوتيوب رجّع {r.status_code}: {msg[:120]}"
