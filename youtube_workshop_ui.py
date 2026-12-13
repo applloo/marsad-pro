@@ -43,6 +43,8 @@ def _save(st, ctx, ws, msg="✅ اتحفظ"):
         ok, note = ctx["save_ws"](ws)
     else:
         ok, note = ctx["persist"](), ""
+    if ws.get("events"):
+        ws["events"][0]["ok"] = bool(ok)
     log = st.session_state.setdefault("yt_save_log", [])
     log.insert(0, f"{yw.fmt_date(yw.now_iso())} · {'✅' if ok else '❌'} · {ws.get('topic', '')[:30]} · {note or msg}")
     del log[40:]
@@ -101,7 +103,19 @@ def render(st, ctx):
     # ───── اختيار الورشة ─────
     labels = ["➕ ورشة جديدة"] + [f"🎬 {w.get('topic') or 'بدون اسم'} · {yw.fmt_date(w.get('created_at'))[:10]}" for w in wss]
     ids = [None] + [w["id"] for w in wss]
-    active = st.session_state.get("yt_active")
+    active = st.session_state.get("yt_active", "?")
+    if active not in ids:
+        # 9.27: بعد ما الصفحة تتحدث بنرجع لنفس الورشة اللي كنت شغال فيها (محفوظة في لينك الصفحة)،
+        # ولو مش موجودة بنفتح آخر ورشة اتشغل فيها — مش أول واحدة في القايمة
+        try:
+            qa = st.query_params.get("yt", "")
+        except Exception:
+            qa = ""
+        if qa in ids:
+            active = qa
+        elif wss:
+            active = max(wss, key=lambda w: str(w.get("updated_at") or w.get("created_at") or ""))["id"]
+        st.session_state["yt_active"] = active
     idx = ids.index(active) if active in ids else (1 if wss else 0)
     choice = st.selectbox(f"📂 الورشة (عندك {len(wss)} ورشة محفوظة)" if wss else "📂 الورشة", labels, index=idx)
     new_active = ids[labels.index(choice)]
@@ -131,6 +145,11 @@ def render(st, ctx):
 
     ws = next(w for w in wss if w["id"] == new_active)
     wid = ws["id"]
+    try:
+        if st.query_params.get("yt", "") != wid:
+            st.query_params["yt"] = wid
+    except Exception:
+        pass
     with st.container(border=True):
         st.markdown(f"#### 1️⃣ الموضوع: {html.escape(ws.get('topic') or '')}")
         t1 = st.text_input("📝 الموضوع", value=ws.get("topic", ""), key=_k(wid, "topic"))
@@ -498,14 +517,48 @@ def _step_collect(st, ctx, store, ws):
                 _save(st, ctx, ws, "✅ الاختيار اتحفظ")
 
 
+def _note_event(ws, what, size, ok=None):
+    """9.27: سجل صغير جوه الورشة نفسها (بيتحفظ معاها) عشان لو حاجة اختفت نعرف إيه اللي حصل بالظبط"""
+    ev = ws.setdefault("events", [])
+    ev.insert(0, {"at": yw.now_iso(), "what": what, "chars": size, **({} if ok is None else {"ok": ok})})
+    del ev[40:]
+
+
+def _paste_autosave(st, ctx, wid, field, sub, key):
+    """9.27: أول ما الرد يتلزق ويسيب المربع، بيتحفظ لوحده فوراً — من غير ما تحتاج تدوس زرار.
+    قبل كده الرد كان بيفضل في الصفحة بس لحد ما تدوس «احفظ»، ولو الصفحة اتقفلت أو اتحدثت (بيحصل كتير على
+    الموبايل لما تروح لجيميناي وترجع) كل الردود اللي ماتحفظتش كانت بتضيع."""
+    txt = st.session_state.get(key, "")
+    ws = next((w for w in ctx["S"]().get("yt_workshops") or [] if w.get("id") == wid), None)
+    if ws is None:
+        return
+    cur = (ws.get(field) or {}).get(sub, "") if sub is not None else ws.get(field, "")
+    if txt == cur:
+        return
+    if sub is not None:
+        ws.setdefault(field, {})[sub] = txt
+    else:
+        ws[field] = txt
+    ws.setdefault("saved_marks", {})[f"{field}.{sub}" if sub is not None else field] = yw.now_iso()
+    _note_event(ws, f"{field}{'.' + sub if sub is not None else ''}", len(txt or ""))
+    _save(st, ctx, ws, "✅ رد جيميناي اتحفظ لوحده")
+
+
 def _paste_box(st, ctx, ws, field, label, key, height=220, sub=None):
     cur = (ws.get(field) or {}).get(sub, "") if sub is not None else ws.get(field, "")
-    txt = st.text_area(label, value=cur, height=height, key=key)
+    txt = st.text_area(label, value=cur, height=height, key=key, on_change=_paste_autosave,
+                       args=(st, ctx, ws["id"], field, sub, key),
+                       help="أول ما تلزق الرد وتدوس برّه المربع بيتحفظ لوحده.")
+    mark = (ws.get("saved_marks") or {}).get(f"{field}.{sub}" if sub is not None else field)
+    if str(cur).strip() and txt == cur:
+        st.caption(f"✅ محفوظ{(' · ' + yw.fmt_date(mark)) if mark else ''}")
     if txt != cur and st.button("💾 احفظ رد جيميناي", key=key + "_s", type="primary"):
         if sub is not None:
             ws.setdefault(field, {})[sub] = txt
         else:
             ws[field] = txt
+        ws.setdefault("saved_marks", {})[f"{field}.{sub}" if sub is not None else field] = yw.now_iso()
+        _note_event(ws, f"{field}{'.' + sub if sub is not None else ''} (زرار)", len(txt or ""))
         _save(st, ctx, ws)
         st.rerun()
 
@@ -643,6 +696,11 @@ def _tools(st, ctx, wss, ws):
         if st.session_state.get("yt_save_log"):
             with st.expander("🧾 سجل الحفظ (ابعته لـ Claude لو حاجة اختفت)"):
                 st.code("\n".join(st.session_state["yt_save_log"]), language=None)
+        if ws.get("events"):
+            with st.expander("🧾 سجل ردود جيميناي المحفوظة (محفوظ مع الورشة — ابعته لـ Claude لو حاجة اختفت)"):
+                st.code("\n".join(f"{yw.fmt_date(e.get('at'))} · {e.get('what')} · {e.get('chars')} حرف"
+                                  + ("" if e.get("ok") is None else (" · ✅" if e.get("ok") else " · ❌"))
+                                  for e in ws["events"]), language=None)
         if ws.get("diag"):
             with st.expander("🔍 تشخيص الجمع (ابعته لـ Claude لو حاجة مش شغالة)"):
                 st.code("\n".join(ws["diag"]), language=None)
