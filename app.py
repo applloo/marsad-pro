@@ -229,7 +229,7 @@ def thumb_html(a):
     return (f"<img class='thumb' src='{html.escape(img, quote=True)}' loading='lazy' referrerpolicy='no-referrer' "
             "onerror=\"this.style.display='none'\" alt=''>")
 
-APP_VERSION = "9.25"  # بيزيد مع كل نسخة جديدة
+APP_VERSION = "9.26"  # بيزيد مع كل نسخة جديدة
 st.set_page_config(page_title="Marsad | مركز الرصد والتحليل", page_icon="🔷", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown(
@@ -7283,6 +7283,14 @@ def _yt_key_note(kid, ok, msg):
     persist()
 
 
+def _yt_keys_restore(records):
+    """9.26: يرجّع مفاتيح اتمسحت (زي ما هي متشفّرة) من النسخ القديمة"""
+    keys = _yt_keys_raw()
+    have = {r.get("id") for r in keys}
+    keys += [dict(r) for r in records if r.get("id") not in have and r.get("enc")]
+    persist()
+
+
 def _yt_key_quota(kid):
     S().setdefault("ai_settings", {}).setdefault("yt_key_out", {})[kid] = _yt_quota_day()
     persist()
@@ -7316,7 +7324,7 @@ if _on("library", "yt"):
                                             "note_key": _yt_key_note, "on_quota": _yt_key_quota,
                                             "can_save_key": bool(PERSIST and _yt_key_server_secret()),
                                             "search_sources": _yt_search_sources, "to_dossiers": _yt_to_dossiers,
-                                            "save_ws": _yt_save_ws,
+                                            "save_ws": _yt_save_ws, "restore_keys": _yt_keys_restore,
                                             "list_versions": (lambda: store.list_versions(GH_TOKEN, GH_GIST, 30)) if PERSIST else None,
                                             "load_version": lambda v: store.load_version(GH_TOKEN, GH_GIST, v)})
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Phase 8.38 scheduled case monitor. Runs after search_job.py and uses Gist as shared state."""
 from __future__ import annotations
-import os, re, json, hashlib
+import os, re, json, hashlib, copy
 from datetime import datetime, timezone
 import job_guard  # noqa: F401 — بيدي كل اتصالات النت مهلة عشان مايعلّقش
 import store
@@ -33,6 +33,20 @@ def item_key(x):
     u=(x.get('url') or '').split('?')[0].rstrip('/')
     return u or hashlib.sha256(json.dumps(x,ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()
 
+def save_changes(token, gid, orig, data, state):
+    """9.26: قبل كده الشغلانة دي كانت بتكتب صورة البيانات اللي خدتها في أولها (ممكن من نص ساعة) فوق كل حاجة،
+    حتى لو ماغيرتش حاجة، فكانت بتمسح أي حاجة اتحفظت من التطبيق في الوقت ده (ورش يوتيوب، مفاتيح، …).
+    دلوقتي: لو مفيش تغيير مابنحفظش خالص، ولو فيه بنقرا أحدث نسخة ونركّب عليها التغييرات بتاعتنا بس."""
+    if data == orig:
+        return 'no_change'
+    fresh = store.load(token, gid)
+    merged, conflicts = store.three_way_merge(orig, data, fresh)
+    if conflicts:
+        state.setdefault('errors', []).append('تعارض اتحل لصالح أحدث نسخة في: ' + ', '.join(conflicts[:8]))
+    store.save(token, gid, merged)
+    return 'merged'
+
+
 def main():
     token, gid = os.getenv('GIST_TOKEN'), os.getenv('GIST_ID')
     if not token or not gid: raise SystemExit('GIST_TOKEN و GIST_ID مطلوبان')
@@ -40,6 +54,7 @@ def main():
     state={'state':'running','started_at':now(),'cases':[],'errors':[],'new_materials':0}
     store.save_file(token,gid,STATUS,state)
     data=store.load(token,gid)
+    orig=copy.deepcopy(data)  # 9.26: صورة البداية — عشان نحفظ اللي اتغير بس، مش الصورة كلها
     results=store.load_file(token,gid,RESULTS,{}) or {}
     scopes=cfg.get('scopes') or ['il','us','uk','rg','eg','wr','wa']
     pool=[]
@@ -71,7 +86,7 @@ def main():
             data=result['store_data']; reports += int(not result.get('duplicate_report'))
         state['cases'].append({'case_id':cid,'title':case.get('title'),'matched':len(matches),'added':added,'status':'updated' if added else 'no_change'})
         state['new_materials'] += added
-    store.save(token,gid,data)
+    state['store_saved'] = save_changes(token, gid, orig, data, state)
     state.update({'state':'done','finished_at':now(),'pool_items':len(pool),'reports_created':reports,'message':'لا توجد مواد جديدة مطابقة' if not state['new_materials'] else 'تم تحديث ملفات القضايا بالمواد الجديدة'})
     store.save_file(token,gid,STATUS,state)
     print(json.dumps(state,ensure_ascii=False))

@@ -165,11 +165,11 @@ def _rescue_box(st, ctx, wss):
     """🛟 GitHub محتفظ بكل حفظة قديمة للتخزين. بندوّر فيها على كل ورشة ونجيب أكتر نسخة كان فيها شغل"""
     if not ctx.get("list_versions"):
         return
-    with st.expander("🛟 ورشة اختفت أو شغل ضاع؟ رجّعه من النسخ المحفوظة القديمة"):
+    with st.expander("🛟 ورشة أو مفتاح اختفى؟ رجّعه من النسخ المحفوظة القديمة"):
         st.caption("كل مرة المرصد بيحفظ، بيتعمل نسخة. هنا بدوّر في آخر 30 نسخة على كل ورشة، وأجيبلك أكتر نسخة كان فيها ردود جيميناي.")
         if st.button("🔎 دوّر في النسخ القديمة", key="yt_rescue_go", use_container_width=True):
             from concurrent.futures import ThreadPoolExecutor
-            found, errs = {}, []
+            found, errs, keys_found = {}, [], {}
             with st.spinner("بدوّر في النسخ القديمة… (ممكن ياخد دقيقة)"):
                 try:
                     versions = ctx["list_versions"]()
@@ -186,6 +186,9 @@ def _rescue_box(st, ctx, wss):
 
                 with ThreadPoolExecutor(max_workers=6) as ex:
                     for v, data in ex.map(one, versions):
+                        for kr in (data.get("ai_settings") or {}).get("yt_keys") or []:
+                            if kr.get("id") and kr.get("enc"):
+                                keys_found.setdefault(kr["id"], kr)
                         for w in data.get("yt_workshops") or []:
                             if not w.get("id"):
                                 continue
@@ -193,11 +196,21 @@ def _rescue_box(st, ctx, wss):
                             if cur is None or _wscore(w) > _wscore(cur[0]):
                                 found[w["id"]] = (w, v.get("at", ""))
             st.session_state["yt_rescue"] = {"items": sorted(found.values(), key=lambda t: _wscore(t[0])[-1], reverse=True),
-                                             "n": len(versions), "errs": errs}
+                                             "n": len(versions), "errs": errs, "keys": list(keys_found.values())}
         res = st.session_state.get("yt_rescue")
         if not res:
             return
         st.caption(f"اتدوّر في {res['n']} نسخة.")
+        have = {k.get("id") for k in ctx.get("keys") or []}
+        lost_keys = [k for k in res.get("keys") or [] if k.get("id") not in have]
+        if lost_keys and ctx.get("restore_keys"):
+            st.markdown(f"**🔑 لقيت {len(lost_keys)} مفتاح يوتيوب كانوا محفوظين واتمسحوا:** "
+                        + "، ".join(html.escape(k.get("name") or "مفتاح") for k in lost_keys))
+            if st.button(f"🛟 رجّع المفاتيح دي ({len(lost_keys)})", key="yt_rescue_keys", type="primary", use_container_width=True):
+                ctx["restore_keys"](lost_keys)
+                st.session_state["yt_key_msg"] = (True, f"🛟 رجعت {len(lost_keys)} مفتاح، وكلهم متشفّرين زي ما كانوا.")
+                st.session_state.pop("yt_rescue", None)
+                st.rerun()
         if not res["items"]:
             st.warning("ملقيتش أي ورشة في النسخ القديمة — يعني الشغل ده مااتحفظش على GitHub خالص. "
                        "ردود جيميناي لسه موجودة في محادثة جيميناي نفسها: افتحها وانسخ كل رد والزقه تاني في دفعته.")
