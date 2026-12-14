@@ -577,7 +577,7 @@ def _paste_autosave(st, ctx, wid, field, sub, key, freeze=None):
     قبل كده الرد كان بيفضل في الصفحة بس لحد ما تدوس «احفظ»، ولو الصفحة اتقفلت أو اتحدثت (بيحصل كتير على
     الموبايل لما تروح لجيميناي وترجع) كل الردود اللي ماتحفظتش كانت بتضيع."""
     txt = st.session_state.get(key, "")
-    ws = next((w for w in ctx["S"]().get("yt_workshops") or [] if w.get("id") == wid), None)
+    ws = next((w for w in ctx["S"]().get(ctx.get("ws_key", "yt_workshops")) or [] if w.get("id") == wid), None)
     if ws is None:
         return
     cur = (ws.get(field) or {}).get(sub, "") if sub is not None else ws.get(field, "")

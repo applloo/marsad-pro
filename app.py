@@ -21,6 +21,8 @@ import dossiers as dossiers_mod
 import secret_box as secret_box_mod
 import youtube_workshop as youtube_workshop_mod
 import youtube_workshop_ui as youtube_workshop_ui_mod
+import social_workshop as social_workshop_mod
+import social_workshop_ui as social_workshop_ui_mod
 import dictionary as dict_mod
 import analysis_lab as analysis_lab_mod
 import analysis_packages as analysis_packages_mod
@@ -229,7 +231,7 @@ def thumb_html(a):
     return (f"<img class='thumb' src='{html.escape(img, quote=True)}' loading='lazy' referrerpolicy='no-referrer' "
             "onerror=\"this.style.display='none'\" alt=''>")
 
-APP_VERSION = "9.31"  # بيزيد مع كل نسخة جديدة
+APP_VERSION = "9.32"  # بيزيد مع كل نسخة جديدة
 st.set_page_config(page_title="Marsad | مركز الرصد والتحليل", page_icon="🔷", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown(
@@ -2175,7 +2177,7 @@ SUB_SECTIONS = {
     "intel": {"wr": "✍️ كتّاب ومحللون", "in": "🛰️ مكتب الاستخبارات", "health": "🩺 صحة المصادر",
               "clusters": "🧩 تجميع الأحداث والروايات", "entities": "🧭 الكيانات والتناقضات"},
     "library": {"dos": "🧵 الملفات والخيوط", "basket": "🧺 سلة المقالات والسكريبت", "sv": "📌 المحفوظات", "lab": "🧠 ورشة التحليل",
-                "dict": "📖 قاموس الكلمات", "yt": "🎬 ورشة يوتيوب"},
+                "dict": "📖 قاموس الكلمات", "yt": "🎬 ورشة يوتيوب", "sm": "💬 ورشة فيس وتويتر"},
 }
 
 
@@ -7296,7 +7298,7 @@ def _yt_key_quota(kid):
     persist()
 
 
-def _yt_save_ws(ws):
+def _yt_save_ws(ws, key="yt_workshops"):
     """9.23: حفظ الورشة. لو الحفظ العام وقف (تعارض مع تاب تاني مفتوح أو مشكلة نت) بنحفظ الورشة دي لوحدها فوق أحدث نسخة.
     بيرجع (اتحفظ؟، ملاحظة)"""
     if not PERSIST:
@@ -7305,9 +7307,9 @@ def _yt_save_ws(ws):
         return True, ""
     why = st.session_state.get("store_err") or "الحفظ العام ماتمّش"
     try:
-        fresh = store.upsert_record(GH_TOKEN, GH_GIST, "yt_workshops", copy.deepcopy(ws))
-        S()["yt_workshops"] = [ws if x.get("id") == ws.get("id") else x for x in fresh.get("yt_workshops", [])]
-        st.session_state.setdefault("store_base", store.empty())["yt_workshops"] = copy.deepcopy(fresh.get("yt_workshops", []))
+        fresh = store.upsert_record(GH_TOKEN, GH_GIST, key, copy.deepcopy(ws))
+        S()[key] = [ws if x.get("id") == ws.get("id") else x for x in fresh.get(key, [])]
+        st.session_state.setdefault("store_base", store.empty())[key] = copy.deepcopy(fresh.get(key, []))
         return True, f"اتحفظت الورشة لوحدها لأن الحفظ العام وقف: {why[:160]}"
     except Exception as e:
         return False, f"{why[:160]} — وحفظ الورشة لوحدها كمان فشل ({type(e).__name__})"
@@ -7327,6 +7329,35 @@ if _on("library", "yt"):
                                             "save_ws": _yt_save_ws, "restore_keys": _yt_keys_restore,
                                             "list_versions": (lambda: store.list_versions(GH_TOKEN, GH_GIST, 30)) if PERSIST else None,
                                             "load_version": lambda v: store.load_version(GH_TOKEN, GH_GIST, v)})
+
+def _sm_to_dossiers(ws, P, make_file):
+    """9.32: منشورات ورشة فيس وتويتر ← «الملفات والخيوط» (+ ملف متابعة بنفس الاسم لو مطلوب)"""
+    posts = social_workshop_mod.to_posts(ws, P)
+    S()["posts"] = posts + [p_ for p_ in S().get("posts", []) if p_.get("sm_ws") != ws.get("id")]
+    msg = f"✅ اتبعت {len(posts)} منشور للملفات والخيوط"
+    if make_file:
+        name = (ws.get("topic") or "").strip()
+        terms = [t for t in youtube_workshop_mod.split_terms(ws.get("terms") or name)][:12]
+        exists = any(r.get("name") == name and r.get("scope", "pol") == P for r in S().get("custom_dossiers", []))
+        if name and terms and not exists:
+            try:
+                _dos_save_cfg(dossiers_mod.add_dossier(_dos_cfg_text(P), name, terms, "ملف"), P)
+                rec = analysis_lab_mod.new_record(name, f"من ورشة فيس وتويتر ({len(posts)} منشور)", terms, "ملف")
+                S().setdefault("custom_dossiers", []).append({**rec, "scope": P})
+                msg += f"، واتعمل ملف متابعة «{name}»"
+            except Exception as e:
+                msg += f"، بس ملف المتابعة ما اتعملش ({type(e).__name__})"
+        elif exists:
+            msg += f"، وملف «{name}» موجود قبل كده"
+    persist()
+    return msg + ". افتح «الملفات والخيوط» ودوس «اربط» عشان يدخلوا في التحليل."
+
+
+if _on("library", "sm"):
+    with tab_library:
+        social_workshop_ui_mod.render(st, {"S": S, "persist": persist, "persist_on": PERSIST, "pw": pw,
+                                           "save_ws": lambda w: _yt_save_ws(w, "sm_workshops"),
+                                           "to_dossiers": _sm_to_dossiers})
 
 if _on("guide"):
     with tab_guide:
