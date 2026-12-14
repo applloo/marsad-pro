@@ -13,6 +13,7 @@
 """
 import re
 import uuid
+from collections.abc import MutableMapping
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote_plus, urlparse, parse_qs
 import xml.etree.ElementTree as ET
@@ -412,6 +413,155 @@ def merge_videos(*lists):
     return out
 
 
+MINE = "لينك إنت لزقته"
+
+
+def is_mine(v):
+    return bool(v.get("mine")) or v.get("via") == MINE
+
+
+def arrange(new, old, pasted_ids=(), keep_old_order=False):
+    """9.28: الفيديوهات اللي إنت لزقت لينكاتها بإيدك بتفضل مجموعة واحدة مع بعض (فوق، بنفس ترتيب ما لزقتها)،
+    وباقي الفيديوهات تحتهم مترتبة من الأحدث. لو الفيديو لقيناه في البحث وإنت كمان لزقته، بيتحسب من بتوعك.
+    keep_old_order: لو فيه ردود جيميناي اتحفظت، الفيديوهات القديمة بتفضل في أماكنها (عشان كل دفعة تفضل
+    على نفس فيديوهاتها) والجديد بيتحط في الآخر — بتوعك الأول."""
+    pasted_ids = list(dict.fromkeys(pasted_ids or []))
+    allv = {}
+    for v in list(old or []) + list(new or []):
+        if not v.get("id"):
+            continue
+        cur = allv.get(v["id"])
+        if cur is None:
+            allv[v["id"]] = v
+        else:  # نفس الفيديو جه مرتين: نكمّل البيانات الناقصة من غير ما نغيّر الاختيار
+            for k, val in v.items():
+                if val not in (None, "", [], {}) and cur.get(k) in (None, "", [], {}):
+                    cur[k] = val
+    for vid in pasted_ids:
+        if vid in allv:
+            allv[vid]["via"] = MINE
+            allv[vid]["mine"] = True
+    for v in allv.values():
+        if v.get("via") == MINE:
+            v["mine"] = True
+
+    def by_date(vs):
+        return sorted(vs, key=lambda v: str(v.get("published") or ""), reverse=True)
+
+    old_ids = [v["id"] for v in old or [] if v.get("id")]
+    if keep_old_order:
+        rest = [allv[i] for i in allv if i not in set(old_ids)]
+        mine_new = [allv[i] for i in pasted_ids if i in allv and i not in set(old_ids)]
+        mine_new += [v for v in rest if is_mine(v) and v not in mine_new]
+        others = by_date([v for v in rest if not is_mine(v)])
+        return [allv[i] for i in old_ids] + mine_new + others
+    mine_old = [allv[i] for i in old_ids if is_mine(allv[i])]
+    mine = mine_old + [allv[i] for i in pasted_ids if i in allv and allv[i] not in mine_old]
+    mine += [v for v in allv.values() if is_mine(v) and v not in mine]
+    others = by_date([v for v in allv.values() if not is_mine(v)])
+    return mine + others
+
+
+# ───────── 9.29: مسارين منفصلين جوه الورشة ─────────
+# 📌 «فيديوهاتي» = اللي إنت لزقت لينكاتها بإيدك، و🔎 «البحث» = اللي جه من القنوات والبحث العام.
+# كل مسار ليه دفعاته وبرومبتاته وردود جيميناي بتاعته لوحده، ومفيش خلط بينهم.
+TRACKS = ("mine", "search")
+TRACKED = ("summaries", "map_text", "verify_text", "layers_text", "script_text", "checks", "style", "minutes",
+           "batch_ids", "saved_marks")
+
+
+def _sfx(track):
+    return "_mine" if track == "mine" else ""
+
+
+class TrackView(MutableMapping):
+    """شباك على الورشة بيشوف مسار واحد بس: الحقول بتاعة المسار بتتقري وتتكتب في الورشة الحقيقية بأسمائها الخاصة،
+    والفيديوهات هي فيديوهات المسار ده بس بترتيب الدفعات."""
+
+    def __init__(self, real, track, videos):
+        self.real, self.track, self._videos = real, track, list(videos)
+        self.sfx = _sfx(track)
+
+    def rk(self, k):
+        return k + self.sfx if (self.sfx and k in TRACKED) else k
+
+    def __getitem__(self, k):
+        if k == "videos":
+            return self._videos
+        if k == "track":
+            return self.track
+        return self.real[self.rk(k)]
+
+    def __setitem__(self, k, v):
+        if k == "videos":
+            self._videos = list(v)
+        else:
+            self.real[self.rk(k)] = v
+
+    def __delitem__(self, k):
+        del self.real[self.rk(k)]
+
+    def __iter__(self):
+        return iter(self.real)
+
+    def __len__(self):
+        return len(self.real)
+
+
+def _filled(d):
+    return {str(k): v for k, v in (d or {}).items() if str(v or "").strip()}
+
+
+def freeze_legacy(ws, size=5):
+    """ورش قديمة: ردود اتحفظت قبل ما نسجل كل دفعة كان فيها أنهي فيديوهات. بنثبّتها على الترتيب القديم (الكل مع بعض)
+    عشان الردود القديمة ماتتلخبطش. بترجع True لو اتغير حاجة."""
+    done = _filled(ws.get("summaries"))
+    ids = ws.setdefault("batch_ids", {})
+    miss = [k for k in done if k not in ids]
+    if not miss:
+        return False
+    old = batches(picked(ws), size)
+    for k in miss:
+        i = int(k) - 1
+        if 0 <= i < len(old):
+            ids[k] = [v["id"] for v in old[i]]
+    return True
+
+
+def track_batches(ws, track, size=5):
+    """دفعات مسار واحد: الدفعات اللي ليها رد محفوظ ثابتة بفيديوهاتها، والفيديوهات الباقية بتتقسم دفعات جديدة بعدها.
+    بترجع [(رقم الدفعة، [فيديوهات])]"""
+    sfx = _sfx(track)
+    byid = {v["id"]: v for v in ws.get("videos") or [] if v.get("id")}
+    done = _filled(ws.get("summaries" + sfx))
+    saved = {k: ids for k, ids in (ws.get("batch_ids" + sfx) or {}).items() if k in done}
+    other_sfx = _sfx("search" if track == "mine" else "mine")
+    other_done = _filled(ws.get("summaries" + other_sfx))
+    taken = {i for k, ids in saved.items() for i in ids}
+    taken |= {i for k, ids in (ws.get("batch_ids" + other_sfx) or {}).items() if k in other_done for i in ids}
+    out = [(int(k), [byid[i] for i in ids if i in byid and byid[i].get("picked", True)]) for k, ids in saved.items()]
+    pool = [v for v in picked(ws) if is_mine(v) == (track == "mine") and v["id"] not in taken]
+    used_nums = {n for n, _ in out}
+    n = 1
+    for chunk in batches(pool, size):
+        while n in used_nums:
+            n += 1
+        out.append((n, chunk))
+        used_nums.add(n)
+    return sorted([b for b in out if b[1]], key=lambda b: b[0])
+
+
+def track_view(ws, track, size=5):
+    bs = track_batches(ws, track, size)
+    return TrackView(ws, track, [v for _, b in bs for v in b]), bs
+
+
+def track_counts(ws):
+    """كام فيديو مختار في كل مسار"""
+    mine = sum(1 for v in picked(ws) if is_mine(v))
+    return mine, len(picked(ws)) - mine
+
+
 # ───────── الورشة نفسها (بتتحفظ في التخزين الدائم) ─────────
 
 def new_workshop(topic, terms_text=""):
@@ -480,7 +630,8 @@ def build_map_prompt(ws):
     parts = [f"--- ملخصات الدفعة {k} ---\n{v.strip()}" for k, v in sorted((ws.get("summaries") or {}).items(), key=lambda kv: int(kv[0]))
              if str(v).strip()]
     body = "\n\n".join(parts) or "(لسه مفيش ملخصات)"
-    return f"""انت محرر أخبار شاطر. معايا ملخصات تفصيلية لفيديوهات يوتيوب من قنوات مصرية وعربية عن موضوع واحد: «{topic}».
+    mine = "\nالفيديوهات دي أنا اللي اخترتها بنفسي (مش من بحث عام)." if ws.get("track") == "mine" else ""
+    return f"""انت محرر أخبار شاطر. معايا ملخصات تفصيلية لفيديوهات يوتيوب من قنوات مصرية وعربية عن موضوع واحد: «{topic}».{mine}
 عايز منك «خريطة الموضوع» بالعامية المصرية البسيطة:
 
 1) الموضوع ده جواه كام موضوع فرعي أو زاوية؟ لكل زاوية: اسمها، وأنهي قنوات اتكلمت فيها، وأهم اللي اتقال.
@@ -552,9 +703,16 @@ def build_script_prompt(ws, style, minutes=7, audience="الجمهور المص�
 
 
 def workshop_text(ws):
-    """الورشة كلها في ملف نصي واحد (للتنزيل)"""
-    out = [f"🎬 ورشة يوتيوب: {ws.get('topic')}", f"الكلمات: {ws.get('terms')}", f"اتعملت: {fmt_date(ws.get('created_at'))}", "",
-           "═══ الفيديوهات المختارة ═══", _video_lines(picked(ws)), ""]
+    """الورشة كلها في ملف نصي واحد (للتنزيل) — كل مسار في جزء لوحده"""
+    if not isinstance(ws, TrackView):
+        head = [f"🎬 ورشة يوتيوب: {ws.get('topic')}", f"الكلمات: {ws.get('terms')}", f"اتعملت: {fmt_date(ws.get('created_at'))}", ""]
+        parts = []
+        for tr, title in (("mine", "📌 الفيديوهات اللي اخترتها بنفسي"), ("search", "🔎 فيديوهات القنوات والبحث")):
+            view, _ = track_view(ws, tr)
+            if view["videos"] or _filled(view.get("summaries")):
+                parts += [f"████████ {title} ████████", workshop_text(view), ""]
+        return "\n".join(head + parts)
+    out = ["═══ الفيديوهات ═══", _video_lines(picked(ws)), ""]
     for k, v in sorted((ws.get("summaries") or {}).items(), key=lambda kv: int(kv[0])):
         out += [f"═══ ملخص الدفعة {k} ═══", str(v).strip(), ""]
     for title, key in (("خريطة الموضوع", "map_text"), ("التأكد من المصادر", "verify_text"), ("ما وراء الخبر (الطبقات الأربعة)", "layers_text"),
@@ -689,6 +847,8 @@ def split_summaries(ws):
 
 def to_posts(ws, scope="pol"):
     """كل فيديو مختار بيبقى «منشور» من منصة يوتيوب في الملفات والخيوط (بيتعامل كادعاءات محتاجة تحقق، مش أخبار مؤكدة)"""
+    if not isinstance(ws, TrackView):
+        return [p for tr in TRACKS for p in to_posts(track_view(ws, tr)[0], scope)]
     per = split_summaries(ws)
     out = []
     for n, v in enumerate(picked(ws), 1):

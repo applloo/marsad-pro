@@ -33,8 +33,18 @@ def _k(*parts):
     return "yt_" + hashlib.md5("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:12]
 
 
+def _wid(ws):
+    """مفتاح الخانات: كل مسار ليه خاناته لوحده عشان ماتتلخبطش"""
+    return ws["id"] + (getattr(ws, "sfx", "") or "")
+
+
+def _rk(ws, field):
+    return ws.rk(field) if hasattr(ws, "rk") else field
+
+
 def _save(st, ctx, ws, msg="✅ اتحفظ"):
     """9.23: نتيجة الحفظ بتتسجل وبتفضل ظاهرة (قبل كده التحذير كان بيختفي فوراً مع تحديث الصفحة)"""
+    ws = getattr(ws, "real", ws)  # 9.29: لو جالنا شباك مسار، بنحفظ الورشة الحقيقية
     ws["updated_at"] = yw.now_iso()
     if not ctx.get("persist_on"):
         st.toast(msg)
@@ -166,16 +176,33 @@ def render(st, ctx):
         st.info("👆 هات فيديوهات واختار اللي عايزه، وبعدين هتظهر خطوات التلخيص.")
         _tools(st, ctx, wss, ws)
         return
-    _step_summaries(st, ctx, ws, vids, pw)
-    _step_map(st, ctx, ws, pw)
-    _step_verify(st, ctx, ws, pw)
-    _step_layers(st, ctx, ws, pw)
-    _step_script(st, ctx, ws, pw)
+    # 9.29: مسارين منفصلين — فيديوهاتك اللي اخترتها لوحدها، وفيديوهات البحث لوحدها، وكل واحد ليه برومبتاته وردوده
+    n_mine, n_search = yw.track_counts(ws)
+    with st.container(border=True):
+        st.markdown("#### 🧭 هتشتغل على أنهي مجموعة؟")
+        opts = ([f"📌 فيديوهاتي اللي اخترتها ({n_mine})"] if n_mine else []) + ([f"🔎 فيديوهات القنوات والبحث ({n_search})"] if n_search else [])
+        if len(opts) > 1:
+            pick = st.radio("المجموعة", opts, key=_k(wid, "track"), label_visibility="collapsed")
+            st.caption("كل مجموعة ليها برومبتات جيميناي وردوده لوحدها، ومفيش خلط بينهم. تقدر تخلّص واحدة وبعدين ترجع للتانية.")
+        else:
+            pick = opts[0]
+            st.caption("دلوقتي عندك " + pick + " بس.")
+        track = "mine" if pick.startswith("📌") else "search"
+        size = st.radio("كام فيديو في كل دفعة؟", [3, 5, 8], index=1, horizontal=True, key=_k(wid, "bsize", track),
+                        help="جيميناي بيدقق أكتر لما الدفعة صغيرة. 5 مناسبة. (الدفعات اللي اتحفظ ردها مابتتغيرش)")
+    if yw.freeze_legacy(ws, st.session_state.get(_k(wid, "bsize"), 5)):
+        _save(st, ctx, ws, "✅ ثبّتنا الدفعات القديمة على فيديوهاتها")
+    view, batches = yw.track_view(ws, track, size)
+    _step_summaries(st, ctx, view, batches, pw)
+    _step_map(st, ctx, view, pw)
+    _step_verify(st, ctx, view, pw)
+    _step_layers(st, ctx, view, pw)
+    _step_script(st, ctx, view, pw)
     _tools(st, ctx, wss, ws)
 
 
 def _wscore(w):
-    n = sum(1 for x in (w.get("summaries") or {}).values() if str(x).strip())
+    n = sum(1 for f in ("summaries", "summaries_mine") for x in (w.get(f) or {}).values() if str(x).strip())
     return (n, bool((w.get("map_text") or "").strip()), bool((w.get("verify_text") or "").strip()),
             bool((w.get("layers_text") or "").strip()), bool((w.get("script_text") or "").strip()), str(w.get("updated_at") or ""))
 
@@ -469,12 +496,16 @@ def _step_collect(st, ctx, store, ws):
                         diag.insert(0, f"🔑 البحث العام اشتغل بمفتاح «{used}»")
                 if keys and new:
                     yw.with_keys(list(keys), lambda k: yw.api_details(new, k, diag), _out, diag)
+                mine_new = []
                 if pasted.strip():
-                    new += yw.from_links(pasted, api_key, diag)
+                    mine_new = yw.from_links(pasted, api_key, diag)
             old = {v["id"]: v for v in ws.get("videos") or []}
-            for v in new:
+            for v in new + mine_new:
                 v["picked"] = old.get(v["id"], {}).get("picked", True)
-            ws["videos"] = yw.merge_videos(new, list(old.values()))
+            has_replies = any(str(x).strip() for x in (ws.get("summaries") or {}).values())
+            # 9.28: اللي إنت لزقته بيفضل مجموعة لوحده فوق — مش بيتخلط مع نتايج البحث
+            ws["videos"] = yw.arrange(mine_new + new, list(old.values()), [v["id"] for v in mine_new], keep_old_order=has_replies)
+            new = new + mine_new
             ws["channel_status"] = status
             ws["period_choice"], (ws["date_from"], ws["date_to"]) = period, dates
             ws["diag"] = (diag + ws.get("diag", []))[:60]
@@ -506,13 +537,23 @@ def _step_collect(st, ctx, store, ws):
                 _save(st, ctx, ws, "اتمسحت")
                 st.rerun()
             changed = False
-            for v in videos:
-                with st.container(border=True):
-                    st.markdown(_video_card(v), unsafe_allow_html=True)
-                    val = st.checkbox("مختار", value=v.get("picked", True), key=_k(wid, "pick", v["id"]))
-                    if val != v.get("picked", True):
-                        v["picked"] = val
-                        changed = True
+            mine = [v for v in videos if yw.is_mine(v)]
+            others = [v for v in videos if not yw.is_mine(v)]
+            if not any(str(x).strip() for x in (ws.get("summaries") or {}).values()) and videos != mine + others:
+                # لسه مفيش ردود جيميناي: نخلّي ترتيب الدفعات نفسه زي اللي ظاهر (بتوعك الأول مع بعض)
+                ws["videos"] = videos = mine + others
+            groups = ([(f"📌 الفيديوهات اللي إنت اخترتها بنفسك ({len(mine)})", mine)] if mine else []) + \
+                     ([(f"🔎 باقي الفيديوهات من القنوات والبحث ({len(others)})" if mine else None, others)] if others else [])
+            for head, vs in groups:
+                if head:
+                    st.markdown(f"#### {head}")
+                for v in vs:
+                    with st.container(border=True):
+                        st.markdown(_video_card(v), unsafe_allow_html=True)
+                        val = st.checkbox("مختار", value=v.get("picked", True), key=_k(wid, "pick", v["id"]))
+                        if val != v.get("picked", True):
+                            v["picked"] = val
+                            changed = True
             if changed:
                 _save(st, ctx, ws, "✅ الاختيار اتحفظ")
 
@@ -524,7 +565,7 @@ def _note_event(ws, what, size, ok=None):
     del ev[40:]
 
 
-def _paste_autosave(st, ctx, wid, field, sub, key):
+def _paste_autosave(st, ctx, wid, field, sub, key, freeze=None):
     """9.27: أول ما الرد يتلزق ويسيب المربع، بيتحفظ لوحده فوراً — من غير ما تحتاج تدوس زرار.
     قبل كده الرد كان بيفضل في الصفحة بس لحد ما تدوس «احفظ»، ولو الصفحة اتقفلت أو اتحدثت (بيحصل كتير على
     الموبايل لما تروح لجيميناي وترجع) كل الردود اللي ماتحفظتش كانت بتضيع."""
@@ -539,26 +580,43 @@ def _paste_autosave(st, ctx, wid, field, sub, key):
         ws.setdefault(field, {})[sub] = txt
     else:
         ws[field] = txt
+    _freeze(ws, field, sub, txt, freeze)
     ws.setdefault("saved_marks", {})[f"{field}.{sub}" if sub is not None else field] = yw.now_iso()
     _note_event(ws, f"{field}{'.' + sub if sub is not None else ''}", len(txt or ""))
     _save(st, ctx, ws, "✅ رد جيميناي اتحفظ لوحده")
 
 
-def _paste_box(st, ctx, ws, field, label, key, height=220, sub=None):
+def _freeze(ws, field, sub, txt, freeze):
+    """9.29: أول ما رد دفعة يتحفظ، بنسجل الدفعة دي كان فيها أنهي فيديوهات بالظبط — عشان لو فيديوهات جديدة اتضافت
+    أو الترتيب اتغير، الرد يفضل على فيديوهاته ومايتلخبطش"""
+    if freeze is None or sub is None or not field.startswith("summaries"):
+        return
+    ids = ws.setdefault(field.replace("summaries", "batch_ids", 1), {})
+    if str(txt or "").strip():
+        ids.setdefault(sub, list(freeze))
+    else:
+        ids.pop(sub, None)
+
+
+def _paste_box(st, ctx, ws, field, label, key, height=220, sub=None, freeze=None):
     cur = (ws.get(field) or {}).get(sub, "") if sub is not None else ws.get(field, "")
+    real_field = _rk(ws, field)
     txt = st.text_area(label, value=cur, height=height, key=key, on_change=_paste_autosave,
-                       args=(st, ctx, ws["id"], field, sub, key),
+                       args=(st, ctx, ws["id"], real_field, sub, key, freeze),
                        help="أول ما تلزق الرد وتدوس برّه المربع بيتحفظ لوحده.")
-    mark = (ws.get("saved_marks") or {}).get(f"{field}.{sub}" if sub is not None else field)
+    real = getattr(ws, "real", ws)
+    mark = (real.get("saved_marks") or {}).get(f"{real_field}.{sub}" if sub is not None else real_field)
     if str(cur).strip() and txt == cur:
         st.caption(f"✅ محفوظ{(' · ' + yw.fmt_date(mark)) if mark else ''}")
     if txt != cur and st.button("💾 احفظ رد جيميناي", key=key + "_s", type="primary"):
+        real = getattr(ws, "real", ws)
         if sub is not None:
-            ws.setdefault(field, {})[sub] = txt
+            real.setdefault(real_field, {})[sub] = txt
         else:
-            ws[field] = txt
-        ws.setdefault("saved_marks", {})[f"{field}.{sub}" if sub is not None else field] = yw.now_iso()
-        _note_event(ws, f"{field}{'.' + sub if sub is not None else ''} (زرار)", len(txt or ""))
+            real[real_field] = txt
+        _freeze(real, real_field, sub, txt, freeze)
+        real.setdefault("saved_marks", {})[f"{real_field}.{sub}" if sub is not None else real_field] = yw.now_iso()
+        _note_event(real, f"{real_field}{'.' + sub if sub is not None else ''} (زرار)", len(txt or ""))
         _save(st, ctx, ws)
         st.rerun()
 
@@ -567,27 +625,27 @@ def _copy_hint(st):
     st.caption("📋 انسخ البرومبت من علامة النسخ اللي فوق على الشمال في المربع، والزقه في جيميناي، وبعدين الزق الرد تحت.")
 
 
-def _step_summaries(st, ctx, ws, vids, pw):
-    wid = ws["id"]
+def _step_summaries(st, ctx, ws, batches, pw):
+    wid = _wid(ws)
+    mine = ws.get("track") == "mine"
     with st.container(border=True):
-        st.markdown("#### 3️⃣ جيميناي يلخص الفيديوهات")
-        size = st.radio("كام فيديو في كل دفعة؟", [3, 5, 8], index=1, horizontal=True, key=_k(wid, "bsize"),
-                        help="جيميناي بيدقق أكتر لما الدفعة صغيرة. 5 مناسبة.")
-        groups = yw.batches(vids, size)
-        done = sum(1 for i in range(1, len(groups) + 1) if str((ws.get("summaries") or {}).get(str(i), "")).strip())
-        st.progress(done / max(1, len(groups)), text=f"خلصت {done} من {len(groups)} دفعة")
+        st.markdown("#### 3️⃣ جيميناي يلخص " + ("📌 فيديوهاتك اللي اخترتها" if mine else "🔎 فيديوهات القنوات والبحث"))
+        done = sum(1 for n, _ in batches if str((ws.get("summaries") or {}).get(str(n), "")).strip())
+        st.progress(done / max(1, len(batches)), text=f"خلصت {done} من {len(batches)} دفعة")
         start = 1
-        for i, b in enumerate(groups, 1):
-            has = bool(str((ws.get("summaries") or {}).get(str(i), "")).strip())
-            with st.expander(f"{'✅' if has else '⏳'} الدفعة {i} (فيديو {start} لـ {start + len(b) - 1})", expanded=not has and i == done + 1):
-                st.code(pw(yw.build_summary_prompt(ws, b, i, len(groups), start)), language=None)
+        first_open = next((n for n, _ in batches if not str((ws.get("summaries") or {}).get(str(n), "")).strip()), None)
+        for n, b in batches:
+            has = bool(str((ws.get("summaries") or {}).get(str(n), "")).strip())
+            with st.expander(f"{'✅' if has else '⏳'} الدفعة {n} (فيديو {start} لـ {start + len(b) - 1})", expanded=n == first_open):
+                st.code(pw(yw.build_summary_prompt(ws, b, n, len(batches), start)), language=None)
                 _copy_hint(st)
-                _paste_box(st, ctx, ws, "summaries", f"📥 رد جيميناي على الدفعة {i}", _k(wid, "sum", i, size), sub=str(i))
+                _paste_box(st, ctx, ws, "summaries", f"📥 رد جيميناي على الدفعة {n}", _k(wid, "sum", n, *[v["id"] for v in b]),
+                           sub=str(n), freeze=[v["id"] for v in b])
             start += len(b)
 
 
 def _step_map(st, ctx, ws, pw):
-    wid = ws["id"]
+    wid = _wid(ws)
     if not any(str(v).strip() for v in (ws.get("summaries") or {}).values()):
         return
     with st.container(border=True):
@@ -599,7 +657,7 @@ def _step_map(st, ctx, ws, pw):
 
 
 def _step_verify(st, ctx, ws, pw):
-    wid = ws["id"]
+    wid = _wid(ws)
     if not (ws.get("map_text") or "").strip() and not any(str(v).strip() for v in (ws.get("summaries") or {}).values()):
         return
     with st.container(border=True):
@@ -638,7 +696,7 @@ def _step_verify(st, ctx, ws, pw):
 
 def _step_layers(st, ctx, ws, pw):
     """🧅 ما وراء الخبر: اللي مكتوب ← التوقيت ← اللي ما اتقالش ← مين المستفيد"""
-    wid = ws["id"]
+    wid = _wid(ws)
     if not (ws.get("map_text") or "").strip() and not any(str(v).strip() for v in (ws.get("summaries") or {}).values()):
         return
     with st.container(border=True):
@@ -656,7 +714,7 @@ def _step_layers(st, ctx, ws, pw):
 
 
 def _step_script(st, ctx, ws, pw):
-    wid = ws["id"]
+    wid = _wid(ws)
     if not (ws.get("map_text") or "").strip():
         return
     with st.container(border=True):
