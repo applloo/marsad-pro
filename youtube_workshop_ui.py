@@ -139,7 +139,7 @@ def render(st, ctx):
         with st.container(border=True):
             st.markdown("#### 1️⃣ الموضوع")
             topic = st.text_input("📝 الموضوع اللي اتثار", key="yt_new_topic", placeholder="مثال: الحوثيين وسفن البحر الأحمر")
-            terms = st.text_input("🔑 كلمات البحث في عناوين الفيديوهات (افصل بينها بفاصلة)", key="yt_new_terms",
+            terms = st.text_input("🔑 كلمات البحث في عناوين الفيديوهات (افصل بينها بفاصلة أو نقطة)", key="yt_new_terms",
                                   placeholder="الحوثيين، البحر الأحمر، سفينة")
             st.caption("الكلمات دي هي اللي بندوّر بيها في عناوين الفيديوهات. حط أكتر من صيغة: «الحوثي، الحوثيين، أنصار الله».")
             if st.button("🚀 ابدأ الورشة", type="primary", use_container_width=True, key="yt_create"):
@@ -163,7 +163,7 @@ def render(st, ctx):
     with st.container(border=True):
         st.markdown(f"#### 1️⃣ الموضوع: {html.escape(ws.get('topic') or '')}")
         t1 = st.text_input("📝 الموضوع", value=ws.get("topic", ""), key=_k(wid, "topic"))
-        t2 = st.text_input("🔑 كلمات البحث (افصل بفاصلة)", value=ws.get("terms", ""), key=_k(wid, "terms"))
+        t2 = st.text_input("🔑 كلمات البحث (افصل بفاصلة أو نقطة)", value=ws.get("terms", ""), key=_k(wid, "terms"))
         if (t1, t2) != (ws.get("topic", ""), ws.get("terms", "")):
             if st.button("💾 احفظ التعديل", key=_k(wid, "save_topic")):
                 ws["topic"], ws["terms"] = t1.strip(), t2.strip()
@@ -434,6 +434,13 @@ def _step_collect(st, ctx, store, ws):
         mode = "all" if st.radio("العنوان لازم يكون فيه", ["أي كلمة من كلماتك", "كل كلماتك"], horizontal=True,
                                  key=_k(wid, "mode")).startswith("كل") else "any"
         terms = yw.split_terms(ws.get("terms") or ws.get("topic"))
+        if terms:
+            with st.expander(f"🔤 بندوّر بكلماتك بكل أشكالها ({len(terms)} كلمة)"):
+                st.caption("الهمزات (أ إ آ ا) والتاء المربوطة (ة ه) والياء (ى ي) كلها بتتحسب حرف واحد، "
+                           "وبندوّر كمان على الكلمة من غير «ال» ومن غير (و ب ل ف ك) في أولها، وعلى مرادفاتها المشهورة:")
+                for t in terms:
+                    forms = sorted({f for fs in yw.term_forms(t) for f in fs})
+                    st.markdown(f"- **{html.escape(t)}** ← " + "، ".join(html.escape(f) for f in forms))
 
         chans = _all_channels(store)
         chosen = []
@@ -470,7 +477,7 @@ def _step_collect(st, ctx, store, ws):
                         "لحد ما يتحط: افتح البحث الجاهز ده في يوتيوب، وانسخ لينكات الفيديوهات اللي عاجباك والزقها تحت.")
                 st.link_button("🔎 افتح البحث في يوتيوب", yw.youtube_search_link(ws.get("topic") or " ".join(terms), days),
                                use_container_width=True)
-        pasted = st.text_area("🔗 لينكات فيديوهات تلزقها بإيدك (لينك في كل سطر، أو أي نص فيه لينكات)", height=90, key=_k(wid, "paste"))
+        pasted = st.text_area("🔗 لينكات فيديوهات تلزقها بإيدك (لينك في كل سطر، أو أي نص فيه لينكات)", height=260, key=_k(wid, "paste"))
 
         if st.button("🔎 هات الفيديوهات", type="primary", use_container_width=True, key=_k(wid, "go")):
             diag, new = [], []

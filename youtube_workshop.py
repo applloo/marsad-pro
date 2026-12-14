@@ -134,25 +134,74 @@ def thumb_url(vid):
 
 
 def norm_ar(s):
+    """9.31: كل أشكال الحرف الواحد بتبقى شكل واحد: أ إ آ ٱ ← ا، ة ← ه، ى ← ي، ؤ ← و، ئ ← ي،
+    والتشكيل والتطويل بيتشالوا، والأرقام الهندي (١٢٣) بتبقى 123"""
     s = str(s or "").lower()
     s = re.sub("[إأآٱ]", "ا", s)
-    s = s.replace("ة", "ه").replace("ى", "ي").replace("ـ", "")
-    return re.sub("[ً-ْ]", "", s)
+    s = s.replace("ة", "ه").replace("ى", "ي").replace("ؤ", "و").replace("ئ", "ي").replace("ـ", "")
+    s = s.replace("ی", "ي").replace("ک", "ك")
+    s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    return re.sub("[ً-ْٰ]", "", s)
 
 
 def split_terms(text):
-    return [t.strip() for t in re.split(r"[,،;\n]+", str(text or "")) if t.strip()]
+    """الكلمات بتتفصل بالفاصلة (عربي أو إنجليزي) أو النقطة أو الشرطة المايلة أو سطر جديد —
+    عشان لو الكتابة بالصوت حطت نقطة بدل الفاصلة، كل كلمة تتحسب لوحدها"""
+    return [t.strip(" .-_|") for t in re.split(r"[,،;؛\n.|/]+", str(text or "")) if t.strip(" .-_|")]
+
+
+# كلمات بتتقال بأكتر من شكل في عناوين الأخبار — لو كتبت واحدة منهم بندوّر على الباقيين كمان
+SYNONYMS = [
+    "ارتفاع رفع يرفع ترفع زياده زيادات زيادة يزيد تزيد غلاء تحريك صعود قفزه قفزة",
+    "انخفاض خفض تخفيض تراجع هبوط نزول يتراجع تنخفض",
+    "اسعار سعر الاسعار تسعير تسعيره",
+    "البنزين بنزين الوقود وقود المحروقات محروقات السولار سولار",
+    "الدولار دولار",
+    "الجنيه جنيه العمله",
+    "الكهرباء كهرباء",
+    "الغاز غاز",
+    "الدعم دعم",
+    "الحكومه حكومه الحكومة",
+    "صندوق النقد",
+]
+_SYN = {}
+for _line in SYNONYMS:
+    _grp = {norm_ar(w) for w in _line.split()}
+    for _w in _grp:
+        _SYN.setdefault(_w, set()).update(_grp)
+
+_PREFIX = re.compile(r"^(?:و|ف|ب|ل|ك)?(?:ال)?")
+
+
+def word_forms(word):
+    """كل الأشكال اللي هندوّر بيها على الكلمة: من غير «ال»، ومن غير «و/ب/ل/ف/ك» في أولها، ومرادفاتها"""
+    w = norm_ar(word).strip(" .,،-_|\"'«»()[]")
+    if not w:
+        return set()
+    out = {w}
+    bare = _PREFIX.sub("", w) if len(w) > 4 else w
+    if len(bare) >= 3:
+        out.add(bare)
+    for x in list(out):
+        out |= _SYN.get(x, set()) | _SYN.get("ال" + x, set())
+    return {x for x in out if len(x) >= 2}
+
+
+def term_forms(term):
+    """كلمة البحث (ولو أكتر من كلمة) ← أشكال كل كلمة فيها"""
+    return [word_forms(w) for w in norm_ar(term).split() if word_forms(w)]
 
 
 def matches(text, terms, mode="any"):
-    """الفيديو عن الموضوع لو عنوانه/وصفه فيه كلمة (أو كل الكلمات) من كلمات الموضوع. بيتسامح في ال التعريف والهمزات"""
+    """الفيديو عن الموضوع لو عنوانه/وصفه فيه كلمة (أو كل الكلمات) من كلمات الموضوع.
+    بيتسامح في الهمزات والتاء المربوطة والياء و«ال» وحروف الأول (و ب ل ف ك) والمرادفات المشهورة"""
     if not terms:
         return True
     t = norm_ar(text)
 
     def one(term):
-        words = [w for w in norm_ar(term).split() if w]
-        return all((w in t) or (w.startswith("ال") and w[2:] in t) for w in words)
+        forms = term_forms(term)
+        return bool(forms) and all(any(f in t for f in fs) for fs in forms)
 
     hits = [one(x) for x in terms]
     return all(hits) if mode == "all" else any(hits)

@@ -229,7 +229,7 @@ def thumb_html(a):
     return (f"<img class='thumb' src='{html.escape(img, quote=True)}' loading='lazy' referrerpolicy='no-referrer' "
             "onerror=\"this.style.display='none'\" alt=''>")
 
-APP_VERSION = "9.29"  # بيزيد مع كل نسخة جديدة
+APP_VERSION = "9.31"  # بيزيد مع كل نسخة جديدة
 st.set_page_config(page_title="Marsad | مركز الرصد والتحليل", page_icon="🔷", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown(
