@@ -46,11 +46,12 @@ def load(token, gist_id):
         return empty()
     content = f.get("content") or ""
     if f.get("truncated") and f.get("raw_url"):
-        content = requests.get(f["raw_url"], headers=_headers(token), timeout=20).text
-    try:
-        return normalize(json.loads(content or "{}"))
-    except ValueError:
-        return empty()
+        raw = requests.get(f["raw_url"], headers=_headers(token), timeout=30)
+        raw.raise_for_status()
+        content = raw.text
+    # 9.33: لو القراية جت ناقصة أو بايظة بنوقف بخطأ، ومانعتبرهاش «تخزين فاضي» —
+    # عشان الحفظة اللي بعدها ماتمسحش كل حاجة
+    return normalize(json.loads(content or "{}"))
 
 
 def save(token, gist_id, data):

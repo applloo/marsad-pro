@@ -66,6 +66,81 @@ def _save(st, ctx, ws, msg="✅ اتحفظ"):
         st.toast("❌ الحفظ الدائم ماتمّش — شوف الرسالة الحمرا فوق")
 
 
+def _create_log(st, prefix, line):
+    log = st.session_state.setdefault(prefix + "_create_log", [])
+    log.insert(0, f"{yw.fmt_date(yw.now_iso())} · {line}")
+    del log[20:]
+
+
+def _pick_workshop(st, wss, prefix, icon, unit):
+    """9.33: اختيار الورشة بالدوس بس، من غير خانة بتتكتب فيها.
+    قبل كده كانت قايمة شكلها خانة كتابة، فاسم الورشة الجديدة كان بيتكتب فيها وتطلع No results.
+    بيرجع رقم الورشة المفتوحة، أو None لو هنعمل ورشة جديدة"""
+    ids = [w["id"] for w in wss]
+    act = prefix + "_active"
+    active = st.session_state.get(act, "?")
+    if active is not None and active not in ids:
+        try:
+            qa = st.query_params.get(prefix, "")
+        except Exception:
+            qa = ""
+        if qa in ids:
+            active = qa
+        elif wss:
+            active = max(wss, key=lambda w: str(w.get("updated_at") or w.get("created_at") or ""))["id"]
+        else:
+            active = None
+        st.session_state[act] = active
+    if not wss:
+        return None
+    if active is not None:
+        if st.button("➕ اعمل ورشة جديدة", key=prefix + "_new_btn", type="primary", use_container_width=True):
+            st.session_state[act] = None
+            st.rerun()
+    with st.expander(f"📂 الورش المحفوظة ({len(wss)}) — دوس على اللي عايز تفتحها", expanded=active is None):
+        def label(i):
+            w = wss[ids.index(i)]
+            return (f"{icon} {w.get('topic') or 'بدون اسم'} · {len(w.get('videos') or [])} {unit} · "
+                    f"{yw.fmt_date(w.get('created_at'))[:10]}")
+        # المفتاح بيتغير مع الورشة المفتوحة، عشان الاختيار القديم مايفضلش لازق ويرجّعك لورا
+        got = st.radio("الورش", ids, index=ids.index(active) if active in ids else None, format_func=label,
+                       key=f"{prefix}_pick_{st.session_state.get(prefix + '_pick_n', 0)}_{active or 'new'}_{len(ids)}", label_visibility="collapsed")
+    if got is not None and got != active:
+        st.session_state[act] = got
+        st.session_state[prefix + "_pick_n"] = st.session_state.get(prefix + "_pick_n", 0) + 1
+        st.rerun()
+    return active
+
+
+def _new_form(st, ctx, wss, prefix, make, ph_topic, ph_terms, hint):
+    """9.33: نموذج واحد بيتبعت كله مرة واحدة، عشان الدوسة على الزرار ماتضيعش لما الكيبورد يقفل والصفحة تتحرك"""
+    with st.form(prefix + "_new_form", clear_on_submit=False):
+        st.markdown("#### 1️⃣ ورشة جديدة")
+        topic = st.text_input("📝 اكتب الموضوع هنا", key=prefix + "_new_topic", placeholder=ph_topic)
+        terms = st.text_input("🔑 كلمات البحث (افصل بينها بفاصلة أو نقطة) — ممكن تسيبها فاضية", key=prefix + "_new_terms",
+                              placeholder=ph_terms)
+        st.caption(hint)
+        go = st.form_submit_button("🚀 ابدأ الورشة", type="primary", use_container_width=True)
+    if go:
+        topic, terms = topic.strip(), terms.strip()
+        if not (topic or terms):
+            _create_log(st, prefix, "الزرار اتداس بس الموضوع فاضي")
+            st.warning("اكتب الموضوع الأول في خانة «📝 اكتب الموضوع هنا».")
+        else:
+            ws = make(topic or terms, terms or topic)
+            wss.insert(0, ws)
+            st.session_state[prefix + "_active"] = ws["id"]
+            _save(st, ctx, ws, "✅ الورشة اتعملت")
+            bad = st.session_state.get("yt_save_bad")
+            _create_log(st, prefix, f"اتعملت «{ws.get('topic', '')[:40]}» · " + (
+                "التخزين الدائم مقفول" if not ctx.get("persist_on") else f"❌ الحفظ: {bad}" if bad else "✅ اتحفظت"))
+            st.session_state[prefix + "_flash"] = f"✅ ورشة «{ws.get('topic', '')}» اتعملت. كمّل من الخطوة 2️⃣ تحت."
+            st.rerun()
+    if st.session_state.get(prefix + "_create_log"):
+        with st.expander("🔍 سجل إنشاء الورش (صوّره لـ Claude لو ورشة ماتعملتش)"):
+            st.code("\n".join(st.session_state[prefix + "_create_log"]), language=None)
+
+
 def _all_channels(store):
     out = [dict(c, custom=False) for c in yw.DEFAULT_CHANNELS]
     out += [dict(c, custom=True) for c in store.get("yt_channels") or []]
@@ -111,49 +186,15 @@ def render(st, ctx):
     _hot_box(st, ctx, store, wss)
 
     # ───── اختيار الورشة ─────
-    labels = ["➕ ورشة جديدة"] + [f"🎬 {w.get('topic') or 'بدون اسم'} · {yw.fmt_date(w.get('created_at'))[:10]}" for w in wss]
-    ids = [None] + [w["id"] for w in wss]
-    active = st.session_state.get("yt_active", "?")
-    if active not in ids:
-        # 9.27: بعد ما الصفحة تتحدث بنرجع لنفس الورشة اللي كنت شغال فيها (محفوظة في لينك الصفحة)،
-        # ولو مش موجودة بنفتح آخر ورشة اتشغل فيها — مش أول واحدة في القايمة
-        try:
-            qa = st.query_params.get("yt", "")
-        except Exception:
-            qa = ""
-        if qa in ids:
-            active = qa
-        elif wss:
-            active = max(wss, key=lambda w: str(w.get("updated_at") or w.get("created_at") or ""))["id"]
-        st.session_state["yt_active"] = active
-    idx = ids.index(active) if active in ids else (1 if wss else 0)
-    choice = st.selectbox(f"📂 الورشة (عندك {len(wss)} ورشة محفوظة)" if wss else "📂 الورشة", labels, index=idx)
-    new_active = ids[labels.index(choice)]
-    if new_active != active:
-        st.session_state["yt_active"] = new_active
-
-    if new_active is None:
-        if wss:
-            st.info(f"📂 عندك {len(wss)} ورشة محفوظة. عشان تكمّل واحدة منهم اختارها من قايمة «📂 الورشة» اللي فوق. "
-                    "اللي تحت ده لعمل ورشة جديدة بس.")
-        with st.container(border=True):
-            st.markdown("#### 1️⃣ الموضوع")
-            topic = st.text_input("📝 الموضوع اللي اتثار", key="yt_new_topic", placeholder="مثال: الحوثيين وسفن البحر الأحمر")
-            terms = st.text_input("🔑 كلمات البحث في عناوين الفيديوهات (افصل بينها بفاصلة أو نقطة)", key="yt_new_terms",
-                                  placeholder="الحوثيين، البحر الأحمر، سفينة")
-            st.caption("الكلمات دي هي اللي بندوّر بيها في عناوين الفيديوهات. حط أكتر من صيغة: «الحوثي، الحوثيين، أنصار الله».")
-            if st.button("🚀 ابدأ الورشة", type="primary", use_container_width=True, key="yt_create"):
-                if not topic.strip():
-                    st.warning("اكتب الموضوع الأول.")
-                else:
-                    ws = yw.new_workshop(topic, terms or topic)
-                    wss.insert(0, ws)
-                    st.session_state["yt_active"] = ws["id"]
-                    _save(st, ctx, ws, "✅ الورشة اتعملت")
-                    st.rerun()
+    active = _pick_workshop(st, wss, "yt", "🎬", "فيديو")
+    if active is None:
+        _new_form(st, ctx, wss, "yt", yw.new_workshop, "مثال: الحوثيين وسفن البحر الأحمر", "الحوثيين، البحر الأحمر، سفينة",
+                  "الكلمات دي هي اللي بندوّر بيها في عناوين الفيديوهات. لو سبتها فاضية هندوّر بالموضوع نفسه.")
         return
+    if st.session_state.get("yt_flash"):
+        st.success(st.session_state.pop("yt_flash"))
 
-    ws = next(w for w in wss if w["id"] == new_active)
+    ws = next(w for w in wss if w["id"] == active)
     wid = ws["id"]
     try:
         if st.query_params.get("yt", "") != wid:
@@ -268,7 +309,7 @@ def _rescue_box(st, ctx, wss):
                             f"{sc[0]} دفعة ملخّصة · خريطة {'✅' if sc[1] else '—'} · تحقق {'✅' if sc[2] else '—'} · "
                             f"طبقات {'✅' if sc[3] else '—'} · سكريبت {'✅' if sc[4] else '—'}  \nآخر حفظ للنسخة دي: {yw.fmt_date(at)}")
                 if here is not None and _wscore(here)[:5] >= sc[:5]:
-                    st.caption("✅ موجودة عندك دلوقتي بنفس الشغل أو أكتر — مش محتاجة ترجيع. اختارها من قايمة «📂 الورشة».")
+                    st.caption("✅ موجودة عندك دلوقتي بنفس الشغل أو أكتر — مش محتاجة ترجيع. افتحها من «📂 الورش المحفوظة».")
                     continue
                 if st.button("🛟 رجّع الورشة دي", key=f"yt_rescue_{i}", type="primary", use_container_width=True):
                     wss[:] = [w] + [x for x in wss if x.get("id") != w["id"]]

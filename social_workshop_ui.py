@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 import social_workshop as sw
 import youtube_workshop as yw
-from youtube_workshop_ui import (CUSTOM, _copy_hint, _days_ar, _k, _parse_day, _paste_box, _save, _wid)
+from youtube_workshop_ui import (CUSTOM, _copy_hint, _days_ar, _k, _new_form, _parse_day, _paste_box, _pick_workshop, _save, _wid)
 
 KEY = "sm_workshops"
 SRC_LABEL = {sw.MINE: "📌 إنت جبته", sw.GROK: "🤖 من Grok"}
@@ -40,44 +40,15 @@ def render(st, ctx):
             st.rerun()
 
     # ───── اختيار الورشة ─────
-    labels = ["➕ ورشة جديدة"] + [f"💬 {w.get('topic') or 'بدون اسم'} · {len(w.get('videos') or [])} منشور · "
-                                  f"{yw.fmt_date(w.get('created_at'))[:10]}" for w in wss]
-    ids = [None] + [w["id"] for w in wss]
-    active = st.session_state.get("sm_active", "?")
-    if active not in ids:
-        try:
-            qa = st.query_params.get("sm", "")
-        except Exception:
-            qa = ""
-        if qa in ids:
-            active = qa
-        elif wss:
-            active = max(wss, key=lambda w: str(w.get("updated_at") or w.get("created_at") or ""))["id"]
-        st.session_state["sm_active"] = active
-    idx = ids.index(active) if active in ids else 0
-    choice = st.selectbox(f"📂 الورشة (عندك {len(wss)} ورشة محفوظة)" if wss else "📂 الورشة", labels, index=idx, key="sm_pick")
-    new_active = ids[labels.index(choice)]
-    if new_active != active:
-        st.session_state["sm_active"] = new_active
-
-    if new_active is None:
-        with st.container(border=True):
-            st.markdown("#### 1️⃣ الموضوع")
-            topic = st.text_input("📝 الموضوع اللي اتثار", key="sm_new_topic", placeholder="مثال: رفع أسعار البنزين")
-            terms = st.text_input("🔑 كلمات البحث (افصل بينها بفاصلة أو نقطة)", key="sm_new_terms",
-                                  placeholder="البنزين، الوقود، المحروقات، الأسعار")
-            if st.button("🚀 ابدأ الورشة", type="primary", use_container_width=True, key="sm_create"):
-                if not topic.strip():
-                    st.warning("اكتب الموضوع الأول.")
-                else:
-                    ws = sw.new_workshop(topic, terms or topic)
-                    wss.insert(0, ws)
-                    st.session_state["sm_active"] = ws["id"]
-                    _save(st, ctx, ws, "✅ الورشة اتعملت")
-                    st.rerun()
+    active = _pick_workshop(st, wss, "sm", "💬", "منشور")
+    if active is None:
+        _new_form(st, ctx, wss, "sm", sw.new_workshop, "مثال: رفع أسعار البنزين", "البنزين، الوقود، المحروقات، الأسعار",
+                  "الكلمات دي بتدخل في برومبت Grok وفي زراير البحث. لو سبتها فاضية هندوّر بالموضوع نفسه.")
         return
+    if st.session_state.get("sm_flash"):
+        st.success(st.session_state.pop("sm_flash"))
 
-    ws = next(w for w in wss if w["id"] == new_active)
+    ws = next(w for w in wss if w["id"] == active)
     wid = ws["id"]
     try:
         if st.query_params.get("sm", "") != wid:
